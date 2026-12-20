@@ -24,7 +24,7 @@ fn main() -> Result<()> {
                 expected.trim() == hex::encode(key.verifying_key().as_bytes()),
                 "Signing key does not match pinned publisher"
             );
-            publish(Path::new("."), Path::new("plugin-repo/dist"), &key)?;
+            publish(Path::new("."), Path::new("dist"), &key)?;
         }
         _ => bail!("Usage: annatarr-registry keygen <private-file> | publish"),
     }

@@ -69,9 +69,8 @@ pub fn signing_key() -> Result<SigningKey> {
 }
 
 pub fn publish(root: &Path, out: &Path, key: &SigningKey) -> Result<()> {
-    let mut config: Repository = toml::from_str(&fs::read_to_string(
-        root.join("plugin-repo/repository.toml"),
-    )?)?;
+    let mut config: Repository =
+        toml::from_str(&fs::read_to_string(root.join("repository.toml"))?)?;
     config.plugins.sort();
     ensure!(
         !config.plugins.is_empty() && config.plugins.windows(2).all(|pair| pair[0] != pair[1]),
@@ -352,8 +351,8 @@ mod tests {
     #[test]
     fn github_origins() {
         assert_eq!(
-            origin("git@github.com:github-user/foobar.git"),
-            Some("github-user/foobar")
+            origin("git@github.com:A-R-R-Tolkien/annatarr-plugins.git"),
+            Some("A-R-R-Tolkien/annatarr-plugins")
         );
         assert_eq!(
             origin("https://github.com/org/renamed.git"),
@@ -370,8 +369,7 @@ mod tests {
         let plugin = root.join("plugins/test");
         let installed = root.join("installed");
         fs::create_dir_all(&plugin)?;
-        fs::create_dir_all(root.join("plugin-repo"))?;
-        fs::write(root.join("plugin-repo/repository.toml"), "plugins=['test']")?;
+        fs::write(root.join("repository.toml"), "plugins=['test']")?;
         let key = SigningKey::from_bytes(&rand::random());
         let registry = Registry {
             directory: Some(dist.clone()),

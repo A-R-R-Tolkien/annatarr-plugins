@@ -25,31 +25,37 @@ Search ships in the web binary. Test plugins and local settings stay out of the 
    gh secret set ANNATARR_PLUGIN_SIGNING_KEY --env plugin-signing < "$HOME/annatarr.ed25519-seed"
    ```
 
-3. Set repository variable `PKL_LINUX_AMD64_SHA256` to the independently
-   verified SHA-256 of the Pkl 0.32.1 Linux amd64 executable. Allow the publish
-   job to write the `plugin-updates` branch. This transport assumes a public
-   GitHub repository.
+3. Allow the publish job to write the `plugin-updates` branch here.
+   No access to the private application repository is required.
 4. Pin the printed public key in [source.toml](source.toml) before distributing
    Annatarr or set `ANNATARR_PLUGIN_PUBLIC_KEY` on clients through a trusted
    channel. An empty key blocks checking and installing. Never trust a new key
    obtained solely from the update branch.
-5. Run [Publish signed plugin repository](../.github/workflows/plugin-repository.yml)
+5. Run [Publish signed plugin repository](.github/workflows/plugin-repository.yml)
    on the default branch. Relevant pushes also trigger it. Review the source
    and version changes before approving publication. Bump the version in each
    changed plugin's `plugin.toml` for every change to its bytes or manifest.
-   To add another package, extend the allowlist and build/staging lists in CI.
+   Commit only reviewed release WASM files and their matching manifests
+   under `plugins/<name>/`. These inputs are public. Extend `repository.toml`
+   to add another package. The initial release uses Annatarr commit
+   `9e9eade48be0c679765863e087a179adb0492770` with the local home path in
+   WASM diagnostics replaced by `/build/runner`.
 
 ## Check and install
 
-The CLI embeds the source defaults at compile time. Pass `--source path/to/source.toml`
-to override them at runtime. With detection enabled the repository comes from
+The plugin repository must be publicly readable for anonymous updates.
+Only the allowlisted WASM components and their manifests are distributed.
+
+Existing CLI builds may embed an older repository. Copy this checkout's
+trusted `source.toml` to the client and pin the public key. Pass `--source path/to/source.toml`
+to override the embedded defaults at runtime. With detection enabled the repository comes from
 `GITHUB_REPOSITORY`, then a GitHub HTTPS or SSH origin, then
-`github-user/foobar`. After a rename, update the fallback for clients outside
+`A-R-R-Tolkien/annatarr-plugins`. After a rename, update the fallback for clients outside
 a checkout. Set `detect_repository = false` to use the configured name exclusively.
 
 ```sh
-annatarr --config config.pkl plugins check-updates
-annatarr plugins update movie-plugin
+annatarr --config config.pkl plugins check-updates --source source.toml
+annatarr plugins update movie-plugin --source source.toml
 ```
 
 Checks run on demand and require no running daemon. The first install creates
@@ -66,17 +72,16 @@ From the repository root, with the key generated above and the public key
 exported as `ANNATARR_PLUGIN_PUBLIC_KEY`, run the following.
 
 ```sh
-just build-plugins
 cargo build --locked -p annatarr-registry
 ANNATARR_PLUGIN_SIGNING_KEY="$(cat "$HOME/annatarr.ed25519-seed")" target/debug/annatarr-registry publish
-cp plugin-repo/source.toml plugin-repo/source.local.toml
-echo 'directory = "plugin-repo/dist"' >> plugin-repo/source.local.toml
-annatarr --config config.example.toml plugins check-updates --source plugin-repo/source.local.toml
-annatarr plugins update show-plugin --source plugin-repo/source.local.toml
+cp source.toml source.local.toml
+echo 'directory = "dist"' >> source.local.toml
+annatarr --config ../annatar/config.example.toml plugins check-updates --source source.local.toml
+annatarr plugins update show-plugin --source source.local.toml
 ```
 
 Paths in the source file are relative to the working directory. Only
-`plugin-repo/dist/` is public. Each `catalog.signed` contains a format prefix,
+`dist/` is public. Each `catalog.signed` contains a format prefix,
 Zstd-compressed CBOR and a 64-byte Ed25519 signature over both preceding parts.
 The signed entries cover the exact manifest, version, full WASM BLAKE3 digest
 and ordered chunk hashes. FastCDC uses 16/64/256 KiB boundaries. Each chunk is
@@ -89,10 +94,14 @@ and conflicting builds with the same version.
 
 ## Test without publishing
 
-After staging the three WASM components, build both binaries with
-`cargo build --locked -p annatarr -p annatarr-registry` and run
-`python3 plugin-repo/smoke-test.py` with Python 3.11 or newer. It creates a
-temporary signing key and repository, checks all configured plugins, installs
-them into a temporary directory and compares each component and manifest with
-the staged originals. Run `cargo test --locked -p annatarr-registry` for
-tampering, version conflict, downgrade and atomic update tests.
+With the Annatarr CLI built in debug mode and the three WASM components
+staged here, run the following with Python 3.11 or newer.
+
+```sh
+cargo test --locked
+cargo build --locked
+ANNATARR_ROOT=../annatar python3 smoke-test.py
+```
+
+The smoke test uses a temporary signing key and catalog, checks for updates
+and compares every installed component and manifest with the staged files.

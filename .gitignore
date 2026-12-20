@@ -1,0 +1,4 @@
+/target/
+/dist/
+*.ed25519-seed
+/source.local.toml

@@ -1,7 +1,7 @@
 # Prefer GITHUB_REPOSITORY or this checkout's GitHub origin.
 detect_repository = true
-repository = "github-user/foobar"
+repository = "A-R-R-Tolkien/annatarr-plugins"
 branch = "plugin-updates"
 # Pin the publisher's 32-byte Ed25519 public key here or in ANNATARR_PLUGIN_PUBLIC_KEY.
-public_key = ""
-# For local testing, set directory = "plugin-repo/dist"
+public_key = "6e94a2c1113260bdb265cc1d0f116a9a28cc33c51879e42e97bff032b1d2cc29"
+# For local testing, set directory = "dist"
