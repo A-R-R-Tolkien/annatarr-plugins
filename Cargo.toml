@@ -1,3 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/annatarr-plugin-sdk",
+    "plugins/show-plugin",
+    "plugins/movie-plugin",
+    "plugins/tmdb-discover",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+regex-lite = "0.1.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wit-bindgen = "0.61"
+
 [package]
 name = "annatarr-registry"
 edition = "2024"

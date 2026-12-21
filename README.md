@@ -1,8 +1,11 @@
 # Signed Annatarr plugin repository
 
-The publisher reads [repository.toml](repository.toml) and the staged components
-under `plugins/<name>/`. The allowlist includes movies, shows and TMDB discovery.
-Search ships in the web binary. Test plugins and local settings stay out of the catalog.
+The publisher reads [repository.toml](repository.toml) and builds the
+first-party WASM components from source under `plugins/<name>/` (using
+`crates/annatarr-plugin-sdk` and `wit/world.wit`). Compiled `.wasm` binaries
+are built in CI and gitignored on `main`. The allowlist includes movies, shows
+and TMDB discovery. Search ships in the web binary. Test plugins and local
+settings stay out of the catalog.
 
 ## Set up GitHub
 
@@ -33,13 +36,12 @@ Search ships in the web binary. Test plugins and local settings stay out of the 
    obtained solely from the update branch.
 5. Run [Publish signed plugin repository](.github/workflows/plugin-repository.yml)
    on the default branch. Relevant pushes also trigger it. Review the source
-   and version changes before approving publication. Bump the version in each
-   changed plugin's `plugin.toml` for every change to its bytes or manifest.
-   Commit only reviewed release WASM files and their matching manifests
-   under `plugins/<name>/`. These inputs are public. Extend `repository.toml`
-   to add another package. The initial release uses Annatarr commit
-   `9e9eade48be0c679765863e087a179adb0492770` with the local home path in
-   WASM diagnostics replaced by `/build/runner`.
+   and version changes before approving publication. Each plugin has its own
+   independent `version` in `plugins/<name>/Cargo.toml` and
+   `plugins/<name>/plugin.toml`. Bump the version for each plugin you change;
+   untouched plugins carry forward their exact previously signed `Package`
+   entry and chunks from `plugin-updates/catalog.signed` without being rebuilt.
+   These inputs are public. Extend `repository.toml` to add another package.
 
 ## Check and install
 
@@ -92,14 +94,26 @@ A trusted signature establishes publisher identity. It does not guarantee
 freshness on first install. Existing managed versions reject downgrades
 and conflicting builds with the same version.
 
-## Test without publishing
+## Local development and testing
 
-With the Annatarr CLI built in debug mode and the three WASM components
-staged here, run the following with Python 3.11 or newer.
+With the `wasm32-wasip2` target installed (`rustup target add wasm32-wasip2`),
+the Annatarr CLI built in debug mode, and Python 3.11 or newer:
 
 ```sh
-cargo test --locked
-cargo build --locked
+just test
+just build-plugins
+just smoke-test
+```
+
+Without `just`, run:
+
+```sh
+cargo test --workspace --locked
+RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build -p show-plugin -p movie-plugin -p tmdb-discover --target wasm32-wasip2 --release
+cp target/wasm32-wasip2/release/show_plugin.wasm plugins/show-plugin/show_plugin.wasm
+cp target/wasm32-wasip2/release/movie_plugin.wasm plugins/movie-plugin/movie_plugin.wasm
+cp target/wasm32-wasip2/release/tmdb_discover.wasm plugins/tmdb-discover/tmdb_discover.wasm
+cargo build --locked -p annatarr-registry
 ANNATARR_ROOT=../annatar python3 smoke-test.py
 ```
 

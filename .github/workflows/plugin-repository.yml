@@ -5,9 +5,12 @@ on:
   push:
     paths:
       - "src/**"
+      - "crates/**"
+      - "wit/**"
       - "plugins/**"
       - "source.toml"
       - "repository.toml"
+      - "justfile"
       - "Cargo.lock"
       - "Cargo.toml"
       - ".github/workflows/plugin-repository.yml"
@@ -22,7 +25,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo test --locked
+      - run: rustup target add wasm32-wasip2
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked --release --target wasm32-wasip2 -p show-plugin -p movie-plugin -p tmdb-discover
 
   publish:
     needs: test
@@ -36,13 +41,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: cargo build --locked
-      - name: Sign the catalog and all package hashes
-        env:
-          ANNATARR_PLUGIN_SIGNING_KEY: ${{ secrets.ANNATARR_PLUGIN_SIGNING_KEY }}
-          ANNATARR_PLUGIN_PUBLIC_KEY: ${{ vars.ANNATARR_PLUGIN_PUBLIC_KEY }}
-        run: target/debug/annatarr-registry publish
-      - name: Publish only static files on plugin-updates
+      - run: rustup target add wasm32-wasip2
+      - run: cargo build --locked -p annatarr-registry
+      - name: Fetch existing plugin-updates catalog
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -60,7 +61,54 @@ jobs:
             git fetch --depth=1 origin plugin-updates
             git checkout -B plugin-updates FETCH_HEAD
           fi
-          cp -R "$GITHUB_WORKSPACE/dist/chunks" .
+      - name: Build only new or bumped plugins
+        env:
+          ANNATARR_PLUGIN_PUBLIC_KEY: ${{ vars.ANNATARR_PLUGIN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          prev="$RUNNER_TEMP/registry/catalog.signed"
+          args=()
+          if [[ -f "$prev" ]]; then
+            args+=(--previous-catalog "$prev")
+          fi
+          pending="$(target/debug/annatarr-registry pending "${args[@]}")"
+          if [[ -z "$pending" ]]; then
+            echo "No plugins need rebuilding."
+            exit 0
+          fi
+          for plugin in $pending; do
+            echo "Building $plugin..."
+            RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner --remap-path-prefix=$GITHUB_WORKSPACE=/build/src" \
+              cargo build --locked --release --target wasm32-wasip2 -p "$plugin"
+            wasm="${plugin//-/_}.wasm"
+            cp "target/wasm32-wasip2/release/$wasm" "plugins/$plugin/$wasm"
+          done
+      - name: Sign the catalog and all package hashes
+        env:
+          ANNATARR_PLUGIN_SIGNING_KEY: ${{ secrets.ANNATARR_PLUGIN_SIGNING_KEY }}
+          ANNATARR_PLUGIN_PUBLIC_KEY: ${{ vars.ANNATARR_PLUGIN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          prev="$RUNNER_TEMP/registry/catalog.signed"
+          args=()
+          if [[ -f "$prev" ]]; then
+            args+=(--previous-catalog "$prev")
+          fi
+          target/debug/annatarr-registry publish "${args[@]}"
+      - name: Publish only static files on plugin-updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/registry"
+          cd "$dest"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          mkdir -p chunks
+          if [[ -d "$GITHUB_WORKSPACE/dist/chunks" ]]; then
+            cp -R "$GITHUB_WORKSPACE/dist/chunks/." chunks/
+          fi
           cp "$GITHUB_WORKSPACE/dist/catalog.signed" .
           git add chunks catalog.signed
           if git diff --cached --quiet; then exit 0; fi

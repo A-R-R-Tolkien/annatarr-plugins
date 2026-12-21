@@ -4,6 +4,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fastcdc::v2020::FastCDC;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -30,7 +31,7 @@ struct Metadata {
     api: String,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -68,7 +69,11 @@ pub fn signing_key() -> Result<SigningKey> {
     )?))
 }
 
-pub fn publish(root: &Path, out: &Path, key: &SigningKey) -> Result<()> {
+pub fn decode_verifying_key(value: &str) -> Result<VerifyingKey> {
+    Ok(VerifyingKey::from_bytes(&decode_key(value)?)?)
+}
+
+fn load_repository(root: &Path) -> Result<Vec<String>> {
     let mut config: Repository =
         toml::from_str(&fs::read_to_string(root.join("repository.toml"))?)?;
     config.plugins.sort();
@@ -76,12 +81,88 @@ pub fn publish(root: &Path, out: &Path, key: &SigningKey) -> Result<()> {
         !config.plugins.is_empty() && config.plugins.windows(2).all(|pair| pair[0] != pair[1]),
         "Empty or duplicate plugin list"
     );
+    Ok(config.plugins)
+}
+
+fn load_previous_catalog(path: &Path, key: &VerifyingKey) -> Result<BTreeMap<String, Package>> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("Failed to read previous catalog {}", path.display()))?;
+    let packages = verify(&bytes, key)?;
+    Ok(packages.into_iter().map(|p| (p.name.clone(), p)).collect())
+}
+
+pub fn pending_plugins(
+    root: &Path,
+    previous_catalog: Option<&Path>,
+    key: Option<&VerifyingKey>,
+) -> Result<Vec<String>> {
+    let plugins = load_repository(root)?;
+    let previous = match previous_catalog.filter(|p| p.exists()) {
+        Some(path) => {
+            let key = key.context("Missing public key to verify previous catalog")?;
+            load_previous_catalog(path, key)?
+        }
+        None => BTreeMap::new(),
+    };
+    let mut pending = Vec::new();
+    for name in plugins {
+        let manifest = fs::read_to_string(root.join("plugins").join(&name).join("plugin.toml"))?;
+        let meta = validate(&name, &manifest)?;
+        let desired = semver::Version::parse(&meta.version)?;
+        if let Some(prev) = previous.get(&name) {
+            let prev_ver = semver::Version::parse(&prev.version)?;
+            if desired < prev_ver {
+                bail!("Refusing downgrade of {name} ({desired} < {prev_ver})");
+            }
+            if desired == prev_ver {
+                ensure!(
+                    manifest == prev.manifest,
+                    "{name} manifest changed at version {desired}; bump plugin.toml version before publishing"
+                );
+                continue;
+            }
+        }
+        pending.push(name);
+    }
+    Ok(pending)
+}
+
+pub fn publish(root: &Path, out: &Path, key: &SigningKey) -> Result<()> {
+    publish_with_previous(root, out, key, None)
+}
+
+pub fn publish_with_previous(
+    root: &Path,
+    out: &Path,
+    key: &SigningKey,
+    previous_catalog: Option<&Path>,
+) -> Result<()> {
+    let plugins = load_repository(root)?;
+    let previous = match previous_catalog.filter(|p| p.exists()) {
+        Some(path) => load_previous_catalog(path, &key.verifying_key())?,
+        None => BTreeMap::new(),
+    };
     fs::create_dir_all(out.join("chunks"))?;
     let mut packages = Vec::new();
-    for name in config.plugins {
+    for name in plugins {
         let dir = root.join("plugins").join(&name);
         let manifest = fs::read_to_string(dir.join("plugin.toml"))?;
         let meta = validate(&name, &manifest)?;
+        let desired = semver::Version::parse(&meta.version)?;
+        if let Some(prev) = previous.get(&name) {
+            let prev_ver = semver::Version::parse(&prev.version)?;
+            if desired < prev_ver {
+                bail!("Refusing downgrade of {name} ({desired} < {prev_ver})");
+            }
+            if desired == prev_ver {
+                ensure!(
+                    manifest == prev.manifest,
+                    "{name} manifest changed at version {desired}; bump plugin.toml version before publishing"
+                );
+                packages.push(prev.clone());
+                continue;
+            }
+        }
         let wasm = fs::read(dir.join(filename(&name)))?;
         ensure!(
             wasm.starts_with(b"\0asm\x0d\0\x01\0") && wasm.len() <= MAX_WASM,
@@ -421,6 +502,77 @@ mod tests {
         assert!(fs::read(&path)?.ends_with(b"two"));
         write("1.0.0", b"one")?;
         assert!(registry.install("test", &installed).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_publish_carries_forward_unchanged_plugins() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dist1 = root.join("dist1");
+        let dist2 = root.join("dist2");
+        let alpha = root.join("plugins/alpha");
+        let beta = root.join("plugins/beta");
+        fs::create_dir_all(&alpha)?;
+        fs::create_dir_all(&beta)?;
+        fs::write(root.join("repository.toml"), "plugins = ['alpha', 'beta']")?;
+        let key = SigningKey::from_bytes(&rand::random());
+        let vk = key.verifying_key();
+
+        let write_plugin = |dir: &Path, name: &str, version: &str, body: &[u8]| -> Result<()> {
+            fs::write(
+                dir.join(filename(name)),
+                [b"\0asm\x0d\0\x01\0".as_slice(), body].concat(),
+            )?;
+            fs::write(
+                dir.join("plugin.toml"),
+                format!("[plugin]\nname='{name}'\napi='0.2'\nversion='{version}'\n"),
+            )?;
+            Ok(())
+        };
+
+        write_plugin(&alpha, "alpha", "0.1.0", b"alpha-v1")?;
+        write_plugin(&beta, "beta", "0.1.0", b"beta-v1")?;
+        publish_with_previous(root, &dist1, &key, None)?;
+
+        let prev_catalog = dist1.join("catalog.signed");
+        let initial = verify(&fs::read(&prev_catalog)?, &vk)?;
+        let beta_initial = initial.iter().find(|p| p.name == "beta").unwrap().clone();
+
+        // Bump only alpha and remove beta's WASM binary from disk.
+        write_plugin(&alpha, "alpha", "0.2.0", b"alpha-v2")?;
+        fs::remove_file(beta.join("beta.wasm"))?;
+
+        assert_eq!(
+            pending_plugins(root, Some(&prev_catalog), Some(&vk))?,
+            vec!["alpha".to_owned()]
+        );
+
+        publish_with_previous(root, &dist2, &key, Some(&prev_catalog))?;
+        let updated = verify(&fs::read(dist2.join("catalog.signed"))?, &vk)?;
+        let alpha_updated = updated.iter().find(|p| p.name == "alpha").unwrap();
+        let beta_updated = updated.iter().find(|p| p.name == "beta").unwrap();
+        assert_eq!(alpha_updated.version, "0.2.0");
+        assert_eq!(beta_updated.version, beta_initial.version);
+        assert_eq!(beta_updated.wasm_hash, beta_initial.wasm_hash);
+        assert_eq!(beta_updated.chunks, beta_initial.chunks);
+        assert_eq!(beta_updated.manifest, beta_initial.manifest);
+
+        // Changing a manifest without bumping version fails.
+        fs::write(
+            beta.join("plugin.toml"),
+            "[plugin]\nname='beta'\napi='0.2'\nversion='0.1.0'\ndescription='changed'\n",
+        )?;
+        assert!(pending_plugins(root, Some(&prev_catalog), Some(&vk)).is_err());
+        assert!(publish_with_previous(root, &dist2, &key, Some(&prev_catalog)).is_err());
+
+        // Downgrading a version fails.
+        fs::write(
+            alpha.join("plugin.toml"),
+            "[plugin]\nname='alpha'\napi='0.2'\nversion='0.0.9'\n",
+        )?;
+        assert!(pending_plugins(root, Some(&prev_catalog), Some(&vk)).is_err());
+        assert!(publish_with_previous(root, &dist2, &key, Some(&prev_catalog)).is_err());
         Ok(())
     }
 }
