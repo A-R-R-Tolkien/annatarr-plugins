@@ -139,9 +139,10 @@ fn candidates<'a, S>(
 }
 
 fn details(movie_id: u64, language: Option<&str>) -> EnrichStageOutcome<TmdbStage> {
-    let mut url = format!("https://api.themoviedb.org/3/movie/{movie_id}");
+    let mut url =
+        format!("https://api.themoviedb.org/3/movie/{movie_id}?append_to_response=reviews,credits");
     if let Some(lang) = language {
-        url.push_str(&format!("?language={}", url_encode_query(lang)));
+        url.push_str(&format!("&language={}", url_encode_query(lang)));
     }
     EnrichStageOutcome::Need {
         requests: vec![HttpRequest {
@@ -163,6 +164,11 @@ struct TmdbDetailsResponse {
     runtime: Option<i64>,
     #[serde(default)]
     poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+    reviews: Option<serde_json::Value>,
+    credits: Option<serde_json::Value>,
     #[serde(default)]
     overview: Option<String>,
     #[serde(default)]
@@ -469,6 +475,62 @@ impl MediaPlugin for MoviePlugin {
                     if let Some(path) = details.poster_path.filter(|s| !s.is_empty()) {
                         builder = builder.text("poster_path", path);
                     }
+                    if let Some(path) = details.backdrop_path {
+                        builder = builder.text("backdrop_path", path);
+                    }
+                    if let Some(score) = details.vote_average {
+                        builder = builder.real("tmdb_rating", score);
+                    }
+                    if let Some(count) = details.vote_count {
+                        builder = builder.int("tmdb_votes", count);
+                    }
+                    if let Some(rows) = details
+                        .reviews
+                        .as_ref()
+                        .and_then(|r| r["results"].as_array())
+                    {
+                        let reviews = rows
+                            .iter()
+                            .filter_map(|row| {
+                                let author = row["author"].as_str()?.trim();
+                                let body = row["content"].as_str()?.trim();
+                                if body.is_empty() || author.is_empty() {
+                                    return None;
+                                }
+                                let mut excerpt: String = body.chars().take(600).collect();
+                                if excerpt.len() < body.len() {
+                                    excerpt.push('…');
+                                }
+                                Some(format!(
+                                    "{}\n{excerpt}",
+                                    author.chars().take(100).collect::<String>()
+                                ))
+                            })
+                            .take(3)
+                            .collect();
+                        builder = builder.strings("tmdb_reviews", reviews);
+                    }
+                    if let Some(credits) = details.credits {
+                        let mut people = Vec::new();
+                        for (section, role) in [("cast", "character"), ("crew", "job")] {
+                            if let Some(rows) = credits[section].as_array() {
+                                for row in rows.iter().take(30) {
+                                    if let Some(name) = row["name"].as_str() {
+                                        people.push(
+                                            serde_json::json!([
+                                                section,
+                                                name,
+                                                row[role],
+                                                row["profile_path"]
+                                            ])
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        builder = builder.strings("tmdb_credits", people);
+                    }
                     if let Some(runtime) = details.runtime {
                         builder = builder.int("runtime", runtime);
                     }
@@ -642,7 +704,10 @@ mod tests {
         assert!(results[0].contains("1984") && results[1].contains("2021"));
         item.properties = PropertyBuilder::new().text("tmdb_id", "438631").build();
         let (preview, requests) = EnrichReplayHarness::run::<MoviePlugin, _>(&item, 3, |req| {
-            assert!(req.url.ends_with("/movie/438631"));
+            assert!(
+                req.url
+                    .ends_with("/movie/438631?append_to_response=reviews,credits")
+            );
             HttpResponse {
                 id: req.id,
                 status: 200,
@@ -673,11 +738,11 @@ mod tests {
                     body: br#"{"results":[{"id":438631,"title":"Dune","release_date":"2021-10-22"}]}"#.to_vec(),
                     error: None,
                 }
-            } else if req.url.contains("/movie/438631") {
+            } else if req.url.contains("/movie/438631?append_to_response=reviews,credits") {
                 HttpResponse {
                     id: req.id,
                     status: 200,
-                    body: br#"{"id":438631,"imdb_id":"tt1160419","poster_path":"/movie.jpg","runtime":155,"overview":"Paul Atreides arrives on Arrakis.","release_date":"2021-10-22"}"#.to_vec(),
+                    body: br#"{"id":438631,"imdb_id":"tt1160419","poster_path":"/movie.jpg","backdrop_path":"/scene.jpg","vote_average":8.2,"vote_count":12,"credits":{"cast":[{"name":"Actor","character":"Hero","profile_path":"/face.jpg"}]},"reviews":{"results":[{"author":"Ada","content":"Great!"}]},"runtime":155,"overview":"Paul Atreides arrives on Arrakis.","release_date":"2021-10-22"}"#.to_vec(),
                     error: None,
                 }
             } else {
@@ -698,11 +763,21 @@ mod tests {
         assert_eq!(requests[1].round, 1);
         assert_eq!(
             requests[1].request.url,
-            "https://api.themoviedb.org/3/movie/438631"
+            "https://api.themoviedb.org/3/movie/438631?append_to_response=reviews,credits"
         );
 
         assert_eq!(get_text(&props, "tmdb_id"), Some("438631"));
         assert_eq!(get_text(&props, "imdb_id"), Some("tt1160419"));
+        assert_eq!(get_text(&props, "backdrop_path"), Some("/scene.jpg"));
+        assert_eq!(get_int(&props, "tmdb_votes"), Some(12));
+        assert!(
+            annatarr_plugin_sdk::get_strings(&props, "tmdb_credits").unwrap()[0]
+                .contains("/face.jpg")
+        );
+        assert_eq!(
+            annatarr_plugin_sdk::get_strings(&props, "tmdb_reviews").unwrap()[0],
+            "Ada\nGreat!"
+        );
         assert_eq!(get_text(&props, "poster_path"), Some("/movie.jpg"));
         assert_eq!(get_int(&props, "runtime"), Some(155));
         assert_eq!(

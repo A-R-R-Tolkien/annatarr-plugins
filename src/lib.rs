@@ -4,7 +4,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use fastcdc::v2020::FastCDC;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -125,6 +125,36 @@ pub fn pending_plugins(
         pending.push(name);
     }
     Ok(pending)
+}
+
+pub fn gc_chunks(catalog_path: &Path, chunks_dir: &Path, key: &VerifyingKey) -> Result<usize> {
+    let bytes = fs::read(catalog_path)
+        .with_context(|| format!("Failed to read catalog {}", catalog_path.display()))?;
+    let packages = verify(&bytes, key)?;
+    let live: HashSet<String> = packages
+        .into_iter()
+        .flat_map(|p| p.chunks)
+        .map(|hash| format!("{hash}.zst"))
+        .collect();
+    if !chunks_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(chunks_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.ends_with(".zst") && !live.contains(name_str) {
+            fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn publish(root: &Path, out: &Path, key: &SigningKey) -> Result<()> {
@@ -573,6 +603,69 @@ mod tests {
         )?;
         assert!(pending_plugins(root, Some(&prev_catalog), Some(&vk)).is_err());
         assert!(publish_with_previous(root, &dist2, &key, Some(&prev_catalog)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gc_chunks_removes_only_orphaned_chunks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dist = root.join("dist");
+        let alpha = root.join("plugins/alpha");
+        let beta = root.join("plugins/beta");
+        fs::create_dir_all(&alpha)?;
+        fs::create_dir_all(&beta)?;
+        fs::write(root.join("repository.toml"), "plugins = ['alpha', 'beta']")?;
+        let key = SigningKey::from_bytes(&rand::random());
+        let vk = key.verifying_key();
+
+        let write_plugin = |dir: &Path, name: &str, version: &str, body: &[u8]| -> Result<()> {
+            fs::write(
+                dir.join(filename(name)),
+                [b"\0asm\x0d\0\x01\0".as_slice(), body].concat(),
+            )?;
+            fs::write(
+                dir.join("plugin.toml"),
+                format!("[plugin]\nname='{name}'\napi='0.2'\nversion='{version}'\n"),
+            )?;
+            Ok(())
+        };
+
+        write_plugin(&alpha, "alpha", "0.1.0", b"alpha-v1")?;
+        write_plugin(&beta, "beta", "0.1.0", b"beta-v1")?;
+        publish_with_previous(root, &dist, &key, None)?;
+        let v1_catalog = verify(&fs::read(dist.join("catalog.signed"))?, &vk)?;
+        let alpha_v1_chunk = v1_catalog
+            .iter()
+            .find(|p| p.name == "alpha")
+            .unwrap()
+            .chunks[0]
+            .clone();
+        let beta_chunk = v1_catalog
+            .iter()
+            .find(|p| p.name == "beta")
+            .unwrap()
+            .chunks[0]
+            .clone();
+
+        // Bump alpha in place inside the same dist dir so alpha v1's chunk becomes orphaned.
+        write_plugin(&alpha, "alpha", "0.2.0", b"alpha-v2")?;
+        publish_with_previous(root, &dist, &key, Some(&dist.join("catalog.signed")))?;
+        let v2_catalog = verify(&fs::read(dist.join("catalog.signed"))?, &vk)?;
+        let alpha_v2_chunk = v2_catalog
+            .iter()
+            .find(|p| p.name == "alpha")
+            .unwrap()
+            .chunks[0]
+            .clone();
+
+        let chunks_dir = dist.join("chunks");
+        assert!(chunks_dir.join(format!("{alpha_v1_chunk}.zst")).exists());
+        let removed = gc_chunks(&dist.join("catalog.signed"), &chunks_dir, &vk)?;
+        assert_eq!(removed, 1);
+        assert!(!chunks_dir.join(format!("{alpha_v1_chunk}.zst")).exists());
+        assert!(chunks_dir.join(format!("{alpha_v2_chunk}.zst")).exists());
+        assert!(chunks_dir.join(format!("{beta_chunk}.zst")).exists());
         Ok(())
     }
 }

@@ -8,6 +8,8 @@ struct Movie {
     id: u64,
     #[serde(default, alias = "title")]
     title: String,
+    #[serde(default, alias = "ratings")]
+    ratings: serde_json::Value,
     #[serde(alias = "images")]
     images: Option<Vec<Image>>,
     #[serde(alias = "year")]
@@ -33,8 +35,8 @@ struct Image {
 }
 
 impl Image {
-    fn poster_path(&self) -> Option<&str> {
-        if !self.kind.as_deref()?.eq_ignore_ascii_case("poster") {
+    fn image_path(&self, kind: &str) -> Option<&str> {
+        if !self.kind.as_deref()?.eq_ignore_ascii_case(kind) {
             return None;
         }
         let path = self
@@ -90,8 +92,32 @@ pub(super) fn step(
                         return Err("Unexpected provider movie ID".into());
                     }
                     let mut props = PropertyBuilder::new().text("tmdb_id", id.to_string());
-                    if let Some(path) = movie.images.iter().flatten().find_map(Image::poster_path) {
+                    if let Some(path) = movie
+                        .images
+                        .iter()
+                        .flatten()
+                        .find_map(|i| i.image_path("poster"))
+                    {
                         props = props.text("poster_path", path);
+                    }
+                    if let Some(path) = movie
+                        .images
+                        .iter()
+                        .flatten()
+                        .find_map(|i| i.image_path("fanart"))
+                    {
+                        props = props.text("backdrop_path", path);
+                    }
+                    for (source, key) in [("Tmdb", "tmdb_rating"), ("Imdb", "imdb_rating")] {
+                        let rating = movie
+                            .ratings
+                            .get(source)
+                            .unwrap_or(&movie.ratings[source.to_lowercase()]);
+                        if let Some(value) =
+                            rating.get("Value").unwrap_or(&rating["value"]).as_f64()
+                        {
+                            props = props.real(key, value);
+                        }
                     }
                     if let Some(imdb) = movie.imdb_id {
                         props = props.text("imdb_id", imdb);

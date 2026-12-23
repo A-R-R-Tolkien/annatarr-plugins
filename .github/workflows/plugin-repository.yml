@@ -98,6 +98,7 @@ jobs:
       - name: Publish only static files on plugin-updates
         env:
           GH_TOKEN: ${{ github.token }}
+          ANNATARR_PLUGIN_PUBLIC_KEY: ${{ vars.ANNATARR_PLUGIN_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           dest="$RUNNER_TEMP/registry"
@@ -110,7 +111,8 @@ jobs:
             cp -R "$GITHUB_WORKSPACE/dist/chunks/." chunks/
           fi
           cp "$GITHUB_WORKSPACE/dist/catalog.signed" .
-          git add chunks catalog.signed
+          "$GITHUB_WORKSPACE/target/debug/annatarr-registry" gc chunks --catalog catalog.signed
+          git add -A chunks catalog.signed
           if git diff --cached --quiet; then exit 0; fi
           git commit -m "Publish signed plugins for $GITHUB_SHA"
           git push origin HEAD:refs/heads/plugin-updates

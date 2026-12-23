@@ -1,0 +1,14 @@
+[plugin]
+name = "opensubtitles"
+api = "0.2"
+version = "0.1.0"
+description = "OpenSubtitles REST API v1 subtitle provider"
+
+[capabilities.sidecar]
+allow_hosts = ["api.opensubtitles.com", "www.opensubtitles.com", "dl.opensubtitles.com"]
+max_rounds = 4
+max_requests_per_step = 4
+max_response_bytes = 2000000
+
+[credentials.opensubtitles]
+attach = "header:Api-Key"
