@@ -57,11 +57,11 @@ a checkout. Set `detect_repository = false` to use the configured name exclusive
 
 ```sh
 annatarr --config config.pkl plugins check-updates --source source.toml
-annatarr plugins update movie-plugin --source source.toml
+annatarr plugins update kino --source source.toml
 ```
 
 Checks run on demand and require no running daemon. The first install creates
-`./data/plugins/movie-plugin/movie_plugin.wasm` and its sibling `plugin.toml`.
+`./data/plugins/kino/kino.wasm` and its sibling `plugin.toml`.
 Set the plugin path in your configuration to that WASM path and restart the
 daemon. Repeat the update command for subsequent versions. Use `--root` to
 choose another managed directory. The updater leaves the source tree and
@@ -79,7 +79,7 @@ ANNATARR_PLUGIN_SIGNING_KEY="$(cat "$HOME/annatarr.ed25519-seed")" target/debug/
 cp source.toml source.local.toml
 echo 'directory = "dist"' >> source.local.toml
 annatarr --config ../annatar/config.example.toml plugins check-updates --source source.local.toml
-annatarr plugins update show-plugin --source source.local.toml
+annatarr plugins update saga --source source.local.toml
 ```
 
 Paths in the source file are relative to the working directory. Only
@@ -109,10 +109,10 @@ Without `just`, run:
 
 ```sh
 cargo test --workspace --locked
-RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build -p show-plugin -p movie-plugin -p tmdb-discover --target wasm32-wasip2 --release
-cp target/wasm32-wasip2/release/show_plugin.wasm plugins/show-plugin/show_plugin.wasm
-cp target/wasm32-wasip2/release/movie_plugin.wasm plugins/movie-plugin/movie_plugin.wasm
-cp target/wasm32-wasip2/release/tmdb_discover.wasm plugins/tmdb-discover/tmdb_discover.wasm
+RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build -p saga -p kino -p discovery --target wasm32-wasip2 --release
+cp target/wasm32-wasip2/release/saga.wasm plugins/saga/saga.wasm
+cp target/wasm32-wasip2/release/kino.wasm plugins/kino/kino.wasm
+cp target/wasm32-wasip2/release/discovery.wasm plugins/discovery/discovery.wasm
 cargo build --locked -p annatarr-registry
 ANNATARR_ROOT=../annatar python3 smoke-test.py
 ```

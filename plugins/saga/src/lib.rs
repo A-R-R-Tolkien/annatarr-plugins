@@ -4,11 +4,19 @@
 //! episode release titles with shared release markers, matches against
 //! monitored shows, and evaluates quality upgrades.
 
+mod metadata;
+#[allow(dead_code)]
 #[path = "../../provider.rs"]
 mod provider;
-mod providers;
+mod skyhook;
 mod tmdb;
+mod tvmaze;
 use annatarr_plugin_sdk::release;
+
+use crate::metadata::ShowMetadataProvider;
+use crate::skyhook::SkyhookShow;
+use crate::tmdb::TmdbShow;
+use crate::tvmaze::TvMazeShow;
 
 use annatarr_plugin_sdk::{
     Action, FileInfo, MatchDecision, MatchResult, MediaItem, MediaPlugin, MediaSchema,
@@ -69,8 +77,6 @@ fn clean_extracted_title(prefix: &str) -> String {
 }
 
 mod schema;
-#[path = "../../schema_common.rs"]
-mod schema_common;
 
 impl MediaPlugin for ShowPlugin {
     fn enrich_step(
@@ -79,10 +85,11 @@ impl MediaPlugin for ShowPlugin {
         responses: &[annatarr_plugin_sdk::HttpResponse],
     ) -> annatarr_plugin_sdk::Step {
         match annatarr_plugin_sdk::setting("metadata_provider").as_deref() {
-            Some(source @ ("sonarr" | "custom" | "tvmaze")) => {
-                providers::step(item, state, responses, source)
+            Some("tvmaze") => TvMazeShow.step(item, state, responses),
+            Some(source @ ("sonarr" | "custom")) => {
+                SkyhookShow::new(source == "custom").step(item, state, responses)
             }
-            _ => tmdb::step(item, state, responses),
+            _ => TmdbShow::from_settings().step(item, state, responses),
         }
     }
 
@@ -93,7 +100,7 @@ impl MediaPlugin for ShowPlugin {
         schema::UI.into()
     }
     fn describe_settings() -> String {
-        schema_common::settings(schema::PROVIDERS, schema::QUALITIES)
+        plugin_common::schema_common::settings(schema::PROVIDERS, schema::QUALITIES)
     }
     fn describe_hierarchy() -> Vec<String> {
         vec!["season".into(), "episode".into()]
@@ -462,5 +469,89 @@ mod tests {
         }];
         let v3 = ShowPlugin::evaluate(&rel, &m.parsed, &library[0], &existing_cutoff);
         assert_eq!(v3.action, Action::Skip);
+    }
+
+    #[test]
+    fn maps_tvmaze_and_skyhook_episodes() {
+        use annatarr_plugin_sdk::{EnrichReplayHarness, HttpResponse, configure};
+
+        for source in ["tvmaze", "sonarr", "custom"] {
+            configure(vec![("metadata_provider".into(), source.into())]);
+            let item = MediaItem {
+                id: 1,
+                title: "A Show".into(),
+                monitored: true,
+                properties: vec![],
+            };
+            let (props,calls)=EnrichReplayHarness::run::<ShowPlugin,_>(&item,4,|r|{
+                let body=if r.url.ends_with("/search/shows?q=A%20Show"){
+                    r#"[{"show":{"id":5,"name":"A Show"}}]"#
+                }else if r.url.ends_with("/shows/5?embed=episodes"){
+                    r#"{"id":5,"genres":[],"summary":"<p>Test</p>","externals":{"thetvdb":4},"_embedded":{"episodes":[{"season":1,"number":2,"name":"Pilot","airdate":"2020-01-01"}]}}"#
+                }else if r.url.ends_with("/v1/tvdb/search/en/?term=A%20Show"){
+                    r#"[{"tvdbId":4,"title":"A Show"}]"#
+                }else if r.url.ends_with("/v1/tvdb/shows/en/4"){
+                    r#"{"tvdbId":4,"overview":"Test","episodes":[{"seasonNumber":1,"episodeNumber":2,"title":"Pilot","airDate":"2020-01-01"}]}"#
+                }else{panic!("unexpected request")};
+                HttpResponse{id:r.id,status:200,body:body.into(),error:None}
+            }).unwrap();
+            configure(vec![]);
+            assert!(calls.iter().all(|r| r.request.credential.is_none()));
+            assert_eq!(get_text(&props, "overview"), Some("Test"));
+            assert_eq!(get_text(&props, "tvdb_id"), Some("4"));
+            let batch = props.iter().find(|p| p.key == "entity_metadata").unwrap();
+            let annatarr_plugin_sdk::PropValue::Strings(data) = &batch.value else {
+                panic!()
+            };
+            assert_eq!(data[0], r#"[[[1,2],"Pilot","2020-01-01"]]"#);
+        }
+    }
+
+    #[test]
+    fn maps_tmdb_show_and_seasons() {
+        use annatarr_plugin_sdk::{EnrichReplayHarness, HttpResponse, configure};
+
+        configure(vec![("metadata_provider".into(), "tmdb".into())]);
+        let item = MediaItem {
+            id: 1,
+            title: "Severance".into(),
+            monitored: true,
+            properties: vec![],
+        };
+        let (props, calls) = EnrichReplayHarness::run::<ShowPlugin, _>(&item, 5, |r| {
+            let body = if r.url == "https://api.themoviedb.org/3/search/tv?query=Severance" {
+                r#"{"total_pages":1,"results":[{"id":95396,"name":"Severance","original_name":"Severance"}]}"#
+            } else if r.url == "https://api.themoviedb.org/3/tv/95396?append_to_response=external_ids" {
+                r#"{"id":95396,"status":"Returning Series","overview":"Mark leads a team.","first_air_date":"2022-02-18","poster_path":"/sev.jpg","external_ids":{"tvdb_id":371980},"networks":[{"name":"Apple TV+"}],"genres":[{"name":"Drama"},{"name":"Mystery"}],"seasons":[{"season_number":1}]}"#
+            } else if r.url == "https://api.themoviedb.org/3/tv/95396/season/1" {
+                r#"{"season_number":1,"episodes":[{"episode_number":1,"name":"Good News About Hell","air_date":"2022-02-18"}]}"#
+            } else {
+                panic!("unexpected request: {}", r.url);
+            };
+            HttpResponse {
+                id: r.id,
+                status: 200,
+                body: body.into(),
+                error: None,
+            }
+        })
+        .unwrap();
+        configure(vec![]);
+
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|r| r.request.credential.as_deref() == Some("tmdb")));
+        assert_eq!(get_text(&props, "tmdb_id"), Some("95396"));
+        assert_eq!(get_text(&props, "tvdb_id"), Some("371980"));
+        assert_eq!(get_text(&props, "status"), Some("Returning Series"));
+        assert_eq!(get_text(&props, "overview"), Some("Mark leads a team."));
+        assert_eq!(get_text(&props, "first_air_date"), Some("2022-02-18"));
+        assert_eq!(get_text(&props, "poster_path"), Some("/sev.jpg"));
+        assert_eq!(get_text(&props, "network"), Some("Apple TV+"));
+        assert_eq!(get_text(&props, "genres"), Some("Drama, Mystery"));
+        let batch = props.iter().find(|p| p.key == "entity_metadata").unwrap();
+        let annatarr_plugin_sdk::PropValue::Strings(data) = &batch.value else {
+            panic!()
+        };
+        assert_eq!(data[0], r#"[[[1,1],"Good News About Hell","2022-02-18"]]"#);
     }
 }

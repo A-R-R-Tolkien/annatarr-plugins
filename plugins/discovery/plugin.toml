@@ -1,7 +1,8 @@
 [plugin]
-name = "tmdb-discover"
+name = "discovery"
 api = "0.2"
 version = "0.1.0"
+author = "A. R. R. Tolkien"
 description = "TMDB movie recommendations"
 
 [capabilities.discover]

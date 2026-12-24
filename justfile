@@ -7,10 +7,10 @@ default:
 
 # Build all first-party WASM plugins targeting wasm32-wasip2 and stage next to plugin.toml
 build-plugins:
-    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build -p show-plugin -p movie-plugin -p tmdb-discover --target wasm32-wasip2 --release
-    cp target/wasm32-wasip2/release/show_plugin.wasm plugins/show-plugin/show_plugin.wasm
-    cp target/wasm32-wasip2/release/movie_plugin.wasm plugins/movie-plugin/movie_plugin.wasm
-    cp target/wasm32-wasip2/release/tmdb_discover.wasm plugins/tmdb-discover/tmdb_discover.wasm
+    RUSTFLAGS="--remap-path-prefix=$HOME=/build/runner" cargo build -p saga -p kino -p discovery --target wasm32-wasip2 --release
+    cp target/wasm32-wasip2/release/saga.wasm plugins/saga/saga.wasm
+    cp target/wasm32-wasip2/release/kino.wasm plugins/kino/kino.wasm
+    cp target/wasm32-wasip2/release/discovery.wasm plugins/discovery/discovery.wasm
 
 # Run all workspace unit tests
 test:

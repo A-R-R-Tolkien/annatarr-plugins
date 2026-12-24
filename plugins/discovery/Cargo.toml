@@ -1,5 +1,5 @@
 [package]
-name = "opensubtitles"
+name = "discovery"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -9,5 +9,4 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk" }
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json.workspace = true

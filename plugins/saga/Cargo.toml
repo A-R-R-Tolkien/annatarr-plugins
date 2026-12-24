@@ -1,5 +1,5 @@
 [package]
-name = "show-plugin"
+name = "saga"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 annatarr-plugin-sdk = { path = "../../crates/annatarr-plugin-sdk", features = ["release-parser"] }
+plugin-common = { path = "../../crates/plugin-common" }
 regex-lite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

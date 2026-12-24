@@ -1,8 +1,9 @@
 [plugin]
-name = "show-plugin"
+name = "saga"
 version = "0.1.0"
 api = "0.2"
 media_type = "show"
+author = "A. R. R. Tolkien"
 description = "TV show parsing, matching, and episode quality evaluation"
 
 [capabilities.enrich]

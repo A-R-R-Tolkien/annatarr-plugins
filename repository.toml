@@ -1,2 +1,2 @@
 # Only these first-party WASM packages are published.
-plugins = ["movie-plugin", "show-plugin", "tmdb-discover"]
+plugins = ["kino", "saga", "discovery"]

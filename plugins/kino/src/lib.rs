@@ -4,58 +4,176 @@
 //! release names, matches monitored movies with year validation, evaluates
 //! upgrades, and drives a multi-step sans-IO TMDB metadata enrichment state machine.
 
+pub mod certifications;
+mod metadata;
+#[allow(dead_code)]
 #[path = "../../provider.rs"]
 mod provider;
 mod radarr;
+mod tmdb;
 use annatarr_plugin_sdk::release;
 
 use annatarr_plugin_sdk::{
-    Action, EnrichStageOutcome, EnrichState, FileInfo, HttpRequest, HttpResponse, MatchDecision,
-    MatchResult, MediaItem, MediaPlugin, MediaSchema, ParsedRelease, PropertyBuilder, ReleaseEntry,
-    Step, Verdict, best_existing_quality, compare_quality, export_plugin, get_int, get_text, log,
-    meets_cutoff, normalize_title,
+    Action, FileInfo, HttpResponse, MatchDecision, MatchResult, MediaItem, MediaPlugin,
+    MediaSchema, ParsedRelease, PropertyBuilder, ReleaseEntry, Step, Verdict,
+    best_existing_quality, compare_quality, export_plugin, get_int, get_text, log, meets_cutoff,
+    normalize_title,
 };
 
-use serde::{Deserialize, Serialize};
+use crate::metadata::MovieMetadataProvider;
+use crate::radarr::RadarrMovie;
+use crate::tmdb::TmdbMovie;
 
 /// Movie plugin implementation.
 pub struct MoviePlugin;
 
-fn resolution(title: &str) -> Option<(usize, &'static str)> {
-    release::token(title, &["2160p", "4k", "1080p", "720p"])
+/// Video resolution tier ordered from lowest to highest quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Resolution {
+    P720,
+    P1080,
+    P2160,
 }
 
-fn detect_quality(title: &str, res: &str) -> Option<String> {
-    let is_bluray = release::token(title, &["bluray", "blu-ray", "bdrip", "brrip"]).is_some();
-    let is_remux = release::token(title, &["remux"]).is_some();
-    let label = match res {
-        "2160p" | "4k" => {
-            if is_remux {
-                "2160p-remux"
-            } else if is_bluray {
-                "2160p-bluray"
-            } else {
-                "2160p-webdl"
+impl std::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::P720 => write!(f, "720p"),
+            Self::P1080 => write!(f, "1080p"),
+            Self::P2160 => write!(f, "2160p"),
+        }
+    }
+}
+
+/// Video source/file type ordered from lowest to highest quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VideoFileType {
+    Webdl,
+    Bluray,
+    Remux,
+}
+
+impl std::fmt::Display for VideoFileType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Webdl => write!(f, "webdl"),
+            Self::Bluray => write!(f, "bluray"),
+            Self::Remux => write!(f, "remux"),
+        }
+    }
+}
+
+impl VideoFileType {
+    const PRIORITY: [Self; 3] = [Self::Remux, Self::Bluray, Self::Webdl];
+
+    const fn tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::Remux => &["remux", "bdremux"],
+            Self::Bluray => &["bluray", "blu-ray", "bdrip", "brrip"],
+            Self::Webdl => &["web-dl", "webdl", "webrip", "web"],
+        }
+    }
+
+    pub fn detect(title: &str) -> Self {
+        Self::PRIORITY
+            .into_iter()
+            .find(|ft| release::token(title, ft.tokens()).is_some())
+            .unwrap_or(Self::Webdl)
+    }
+}
+
+/// Error returned when constructing an unsupported [`VideoQuality`] combination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoQualityError {
+    UnsupportedCombination {
+        resolution: Resolution,
+        file_type: VideoFileType,
+    },
+}
+
+impl std::fmt::Display for VideoQualityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedCombination {
+                resolution,
+                file_type,
+            } => write!(
+                f,
+                "unsupported video quality combination: {resolution} with {file_type}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VideoQualityError {}
+
+/// Validated combination of [`Resolution`] and [`VideoFileType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VideoQuality {
+    resolution: Resolution,
+    file_type: VideoFileType,
+}
+
+impl VideoQuality {
+    pub fn new(
+        resolution: Resolution,
+        file_type: VideoFileType,
+    ) -> Result<Self, VideoQualityError> {
+        if matches!((resolution, file_type), (Resolution::P720, VideoFileType::Remux)) {
+            return Err(VideoQualityError::UnsupportedCombination {
+                resolution,
+                file_type,
+            });
+        }
+        Ok(Self {
+            resolution,
+            file_type,
+        })
+    }
+
+    pub fn resolution(self) -> Resolution {
+        self.resolution
+    }
+
+    pub fn file_type(self) -> VideoFileType {
+        self.file_type
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match (self.resolution, self.file_type) {
+            (Resolution::P2160, VideoFileType::Remux) => "2160p-remux",
+            (Resolution::P2160, VideoFileType::Bluray) => "2160p-bluray",
+            (Resolution::P2160, VideoFileType::Webdl) => "2160p-webdl",
+            (Resolution::P1080, VideoFileType::Bluray | VideoFileType::Remux) => "1080p-bluray",
+            (Resolution::P1080, VideoFileType::Webdl) => "1080p-webdl",
+            (Resolution::P720, VideoFileType::Bluray) => "720p-bluray",
+            (Resolution::P720, VideoFileType::Webdl) => "720p-webdl",
+            (Resolution::P720, VideoFileType::Remux) => {
+                unreachable!("validated in VideoQuality::new")
             }
         }
-        "1080p" => {
-            if is_bluray || is_remux {
-                "1080p-bluray"
-            } else {
-                "1080p-webdl"
-            }
-        }
-        "720p" => {
-            if is_bluray {
-                "720p-bluray"
-            } else {
-                "720p-webdl"
-            }
-        }
+    }
+}
+
+impl std::fmt::Display for VideoQuality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn resolution(title: &str) -> Option<(usize, Resolution)> {
+    let (offset, token) = release::token(title, &["2160p", "4k", "1080p", "720p"])?;
+    let res = match token {
+        "2160p" | "4k" => Resolution::P2160,
+        "1080p" => Resolution::P1080,
+        "720p" => Resolution::P720,
         _ => return None,
     };
+    Some((offset, res))
+}
 
-    Some(label.to_owned())
+fn detect_quality(title: &str, res: Resolution) -> Result<VideoQuality, VideoQualityError> {
+    VideoQuality::new(res, VideoFileType::detect(title))
 }
 
 fn clean_title(raw: &str) -> String {
@@ -67,117 +185,13 @@ fn clean_title(raw: &str) -> String {
 }
 
 // The library disambiguates remakes with a display suffix. Providers take the year separately.
-fn movie_title(item: &MediaItem) -> &str {
+pub(crate) fn movie_title(item: &MediaItem) -> &str {
     get_int(&item.properties, "year")
         .and_then(|year| item.title.strip_suffix(&format!(" ({year})")))
         .unwrap_or(&item.title)
 }
 
-fn url_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            b' ' => out.push_str("%20"),
-            b => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-enum TmdbStage {
-    Search,
-    Details { movie_id: u64 },
-}
-
-#[derive(Debug, Deserialize)]
-struct TmdbSearchResponse {
-    #[serde(default)]
-    results: Vec<TmdbSearchResult>,
-    total_pages: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TmdbSearchResult {
-    id: u64,
-    title: String,
-    release_date: Option<String>,
-}
-
-impl TmdbSearchResult {
-    fn year(&self) -> Option<i64> {
-        self.release_date.as_ref()?.get(..4)?.parse().ok()
-    }
-}
-
-// A transient item (id zero) asks for choices without persisting provider data.
-fn candidates<'a, S>(
-    hits: impl Iterator<Item = (u64, &'a str, Option<i64>)>,
-) -> EnrichStageOutcome<S> {
-    let values = hits
-        .filter_map(|(id, title, year)| {
-            let year = year?;
-            if id == 0
-                || title.trim().is_empty()
-                || title.len() > 512
-                || !(1000..=9999).contains(&year)
-            {
-                return None;
-            }
-            Some(serde_json::json!({"id":id, "title":title, "year":year}).to_string())
-        })
-        .take(30)
-        .collect();
-    EnrichStageOutcome::Done(
-        PropertyBuilder::new()
-            .strings("match_candidates", values)
-            .build(),
-    )
-}
-
-fn details(movie_id: u64, language: Option<&str>) -> EnrichStageOutcome<TmdbStage> {
-    let mut url =
-        format!("https://api.themoviedb.org/3/movie/{movie_id}?append_to_response=reviews,credits");
-    if let Some(lang) = language {
-        url.push_str(&format!("&language={}", url_encode_query(lang)));
-    }
-    EnrichStageOutcome::Need {
-        requests: vec![HttpRequest {
-            id: 2,
-            url,
-            headers: vec![("Accept".into(), "application/json".into())],
-            credential: Some("tmdb".into()),
-        }],
-        next_state: TmdbStage::Details { movie_id },
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct TmdbDetailsResponse {
-    id: u64,
-    #[serde(default)]
-    imdb_id: Option<String>,
-    #[serde(default)]
-    runtime: Option<i64>,
-    #[serde(default)]
-    poster_path: Option<String>,
-    backdrop_path: Option<String>,
-    vote_average: Option<f64>,
-    vote_count: Option<i64>,
-    reviews: Option<serde_json::Value>,
-    credits: Option<serde_json::Value>,
-    #[serde(default)]
-    overview: Option<String>,
-    #[serde(default)]
-    release_date: Option<String>,
-}
-
 mod schema;
-#[path = "../../schema_common.rs"]
-mod schema_common;
 
 impl MediaPlugin for MoviePlugin {
     fn describe() -> MediaSchema {
@@ -187,7 +201,7 @@ impl MediaPlugin for MoviePlugin {
         schema::UI.into()
     }
     fn describe_settings() -> String {
-        schema_common::settings(schema::PROVIDERS, schema::QUALITIES)
+        plugin_common::schema_common::settings(schema::PROVIDERS, schema::QUALITIES)
     }
 
     fn parse_release(title: &str) -> ParsedRelease {
@@ -215,7 +229,9 @@ impl MediaPlugin for MoviePlugin {
 
         ParsedRelease {
             media_title,
-            quality: resolution.and_then(|(_, res)| detect_quality(title, res)),
+            quality: resolution
+                .and_then(|(_, res)| detect_quality(title, res).ok())
+                .map(|q| q.as_str().to_owned()),
             release_group: release::release_group(title),
             properties: props.build(),
             raw: title.to_owned(),
@@ -360,190 +376,12 @@ impl MediaPlugin for MoviePlugin {
     }
 
     fn enrich_step(item: &MediaItem, state: Option<&[u8]>, responses: &[HttpResponse]) -> Step {
-        if let Some(source @ ("radarr" | "custom")) =
-            annatarr_plugin_sdk::setting("metadata_provider").as_deref()
-        {
-            return radarr::step(item, state, responses, source == "custom");
+        match annatarr_plugin_sdk::setting("metadata_provider").as_deref() {
+            Some(source @ ("radarr" | "custom")) => {
+                RadarrMovie::new(source == "custom").step(item, state, responses)
+            }
+            _ => TmdbMovie::from_settings().step(item, state, responses),
         }
-        let language = annatarr_plugin_sdk::setting("language").filter(|v| v != "provider");
-        EnrichState::run_stage(
-            state,
-            responses,
-            |stage: Option<TmdbStage>, resps| match stage {
-                None => {
-                    match provider::saved_id(item, "tmdb_id") {
-                        Ok(Some(id)) => return details(id, language.as_deref()),
-                        Err(err) => return EnrichStageOutcome::Failed(err),
-                        Ok(None) => {}
-                    }
-                    let mut url = format!(
-                        "https://api.themoviedb.org/3/search/movie?query={}",
-                        url_encode_query(movie_title(item))
-                    );
-                    if let Some(year) = get_int(&item.properties, "year") {
-                        url.push_str(&format!("&year={year}"));
-                    }
-                    if let Some(lang) = &language {
-                        url.push_str(&format!("&language={}", url_encode_query(lang)));
-                    }
-                    EnrichStageOutcome::Need {
-                        requests: vec![HttpRequest {
-                            id: 1,
-                            url,
-                            headers: vec![("Accept".to_owned(), "application/json".to_owned())],
-                            credential: Some("tmdb".to_owned()),
-                        }],
-                        next_state: TmdbStage::Search,
-                    }
-                }
-                Some(TmdbStage::Search) => {
-                    let Some(resp) = resps.iter().find(|r| r.id == 1) else {
-                        return EnrichStageOutcome::Failed(
-                            "missing TMDB search response".to_owned(),
-                        );
-                    };
-                    if resp.error.is_some() || resp.status >= 400 {
-                        return EnrichStageOutcome::Failed(format!(
-                            "TMDB search failed (status={})",
-                            resp.status
-                        ));
-                    }
-                    let parsed: TmdbSearchResponse = match serde_json::from_slice(&resp.body) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            return EnrichStageOutcome::Failed(format!(
-                                "invalid TMDB search JSON: {err}"
-                            ));
-                        }
-                    };
-                    if item.id == 0 {
-                        return candidates(
-                            parsed
-                                .results
-                                .iter()
-                                .map(|m| (m.id, m.title.as_str(), m.year())),
-                        );
-                    }
-                    let title = normalize_title(movie_title(item));
-                    let year = get_int(&item.properties, "year");
-                    let ids = parsed
-                        .results
-                        .iter()
-                        .filter(|m| {
-                            normalize_title(&m.title) == title
-                                && year.is_none_or(|y| m.year() == Some(y))
-                        })
-                        .map(|m| m.id);
-                    match provider::unique(ids, "TMDB") {
-                        Ok(id) if parsed.total_pages.unwrap_or(1) <= 1 => {
-                            details(id, language.as_deref())
-                        }
-                        _ => EnrichStageOutcome::Failed(
-                            "No unique movie match. Choose a match manually.".into(),
-                        ),
-                    }
-                }
-                Some(TmdbStage::Details { movie_id }) => {
-                    let Some(resp) = resps.iter().find(|r| r.id == 2) else {
-                        return EnrichStageOutcome::Failed(
-                            "missing TMDB details response".to_owned(),
-                        );
-                    };
-                    if resp.error.is_some() || resp.status >= 400 {
-                        return EnrichStageOutcome::Failed(format!(
-                            "TMDB details failed for {movie_id} (status={})",
-                            resp.status
-                        ));
-                    }
-                    let details: TmdbDetailsResponse = match serde_json::from_slice(&resp.body) {
-                        Ok(v) => v,
-                        Err(err) => {
-                            return EnrichStageOutcome::Failed(format!(
-                                "invalid TMDB details JSON: {err}"
-                            ));
-                        }
-                    };
-
-                    if details.id != movie_id {
-                        return EnrichStageOutcome::Failed("Unexpected TMDB movie ID".into());
-                    }
-                    let mut builder =
-                        PropertyBuilder::new().text("tmdb_id", details.id.to_string());
-                    if let Some(imdb) = details.imdb_id.filter(|s| !s.is_empty()) {
-                        builder = builder.text("imdb_id", imdb);
-                    }
-                    if let Some(path) = details.poster_path.filter(|s| !s.is_empty()) {
-                        builder = builder.text("poster_path", path);
-                    }
-                    if let Some(path) = details.backdrop_path {
-                        builder = builder.text("backdrop_path", path);
-                    }
-                    if let Some(score) = details.vote_average {
-                        builder = builder.real("tmdb_rating", score);
-                    }
-                    if let Some(count) = details.vote_count {
-                        builder = builder.int("tmdb_votes", count);
-                    }
-                    if let Some(rows) = details
-                        .reviews
-                        .as_ref()
-                        .and_then(|r| r["results"].as_array())
-                    {
-                        let reviews = rows
-                            .iter()
-                            .filter_map(|row| {
-                                let author = row["author"].as_str()?.trim();
-                                let body = row["content"].as_str()?.trim();
-                                if body.is_empty() || author.is_empty() {
-                                    return None;
-                                }
-                                let mut excerpt: String = body.chars().take(600).collect();
-                                if excerpt.len() < body.len() {
-                                    excerpt.push('…');
-                                }
-                                Some(format!(
-                                    "{}\n{excerpt}",
-                                    author.chars().take(100).collect::<String>()
-                                ))
-                            })
-                            .take(3)
-                            .collect();
-                        builder = builder.strings("tmdb_reviews", reviews);
-                    }
-                    if let Some(credits) = details.credits {
-                        let mut people = Vec::new();
-                        for (section, role) in [("cast", "character"), ("crew", "job")] {
-                            if let Some(rows) = credits[section].as_array() {
-                                for row in rows.iter().take(30) {
-                                    if let Some(name) = row["name"].as_str() {
-                                        people.push(
-                                            serde_json::json!([
-                                                section,
-                                                name,
-                                                row[role],
-                                                row["profile_path"]
-                                            ])
-                                            .to_string(),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        builder = builder.strings("tmdb_credits", people);
-                    }
-                    if let Some(runtime) = details.runtime {
-                        builder = builder.int("runtime", runtime);
-                    }
-                    if let Some(overview) = details.overview.filter(|s| !s.is_empty()) {
-                        builder = builder.text("overview", overview);
-                    }
-                    if let Some(date) = details.release_date.filter(|s| !s.is_empty()) {
-                        builder = builder.text("release_date", date);
-                    }
-                    EnrichStageOutcome::Done(builder.build())
-                }
-            },
-        )
     }
 }
 
@@ -600,6 +438,44 @@ mod tests {
                 .quality
                 .is_none()
         );
+    }
+
+    #[test]
+    fn video_quality_rejects_720p_remux_and_preserves_ordering() {
+        assert_eq!(
+            VideoQuality::new(Resolution::P720, VideoFileType::Remux),
+            Err(VideoQualityError::UnsupportedCombination {
+                resolution: Resolution::P720,
+                file_type: VideoFileType::Remux,
+            })
+        );
+        assert_eq!(
+            detect_quality("Movie.2024.720p.REMUX", Resolution::P720),
+            Err(VideoQualityError::UnsupportedCombination {
+                resolution: Resolution::P720,
+                file_type: VideoFileType::Remux,
+            })
+        );
+        assert!(MoviePlugin::parse_release("Movie.2024.720p.REMUX").quality.is_none());
+        assert_eq!(
+            MoviePlugin::parse_release("Movie.2024.2160p.BDRemux")
+                .quality
+                .as_deref(),
+            Some("2160p-remux")
+        );
+
+        let ordered = [
+            VideoQuality::new(Resolution::P720, VideoFileType::Webdl).unwrap(),
+            VideoQuality::new(Resolution::P720, VideoFileType::Bluray).unwrap(),
+            VideoQuality::new(Resolution::P1080, VideoFileType::Webdl).unwrap(),
+            VideoQuality::new(Resolution::P1080, VideoFileType::Bluray).unwrap(),
+            VideoQuality::new(Resolution::P2160, VideoFileType::Webdl).unwrap(),
+            VideoQuality::new(Resolution::P2160, VideoFileType::Bluray).unwrap(),
+            VideoQuality::new(Resolution::P2160, VideoFileType::Remux).unwrap(),
+        ];
+        for pair in ordered.windows(2) {
+            assert!(pair[0] < pair[1], "expected {:?} < {:?}", pair[0], pair[1]);
+        }
     }
 
     #[test]

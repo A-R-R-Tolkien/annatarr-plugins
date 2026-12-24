@@ -1,7 +1,8 @@
 [plugin]
-name = "opensubtitles"
+name = "babel"
 api = "0.2"
 version = "0.1.0"
+author = "A. R. R. Tolkien"
 description = "OpenSubtitles REST API v1 subtitle provider"
 
 [capabilities.sidecar]

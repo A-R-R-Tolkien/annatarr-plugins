@@ -195,6 +195,6 @@ pub fn describe() -> MediaSchema {
                 widget: Some("textarea".into()),
             },
         ],
-        qualities: super::schema_common::qualities(QUALITIES),
+        qualities: plugin_common::schema_common::qualities(QUALITIES),
     }
 }
