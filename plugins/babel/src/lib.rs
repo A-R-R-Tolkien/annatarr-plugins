@@ -2,84 +2,72 @@ use std::collections::BTreeSet;
 
 use annatarr_plugin_sdk::sidecar::*;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-const API_BASE: &str = "https://api.opensubtitles.com/api/v1";
-const USER_AGENT: &str = "Annatarr v0.1";
-const CREDENTIAL: &str = "opensubtitles";
+pub mod archive;
+pub mod providers;
+
+use providers::{Candidate, ProviderId, USER_AGENT, provider_enabled, season_episode};
 
 const DEFAULT_LANG: &str = "en";
-const ALLOWED_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx"];
+const MAX_REQ_PER_STEP: usize = 16;
 
-struct OpenSubtitles;
+struct Babel;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-enum State {
-    Search {
-        languages: Vec<String>,
-    },
-    DownloadLinks {
-        picks: Vec<Pick>,
-    },
-    FetchFiles {
-        picks: Vec<Pick>,
-    },
+struct State {
+    languages: Vec<String>,
+    os_session_bearer: Option<String>,
+    os_download_requested: bool,
+    fetch_started: bool,
+    next_id: u32,
+    pending: Vec<(u32, PendingOp)>,
+    candidates: Vec<Candidate>,
+    completed: Vec<CompletedFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct Pick {
-    req_id: u32,
+struct CompletedFile {
     language: String,
-    file_id: u64,
     extension: String,
     flags: Vec<String>,
+    content: Vec<u8>,
 }
 
-fn prop_text(item: &MediaItem, key: &str) -> Option<String> {
-    item.properties.iter().find_map(|p| {
-        if p.key != key {
-            return None;
-        }
-        match &p.value {
-            PropValue::Text(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            PropValue::Int(i) => Some(i.to_string()),
-            _ => None,
-        }
-    })
-}
-
-fn numeric_imdb_id(item: &MediaItem) -> Option<String> {
-    let raw = prop_text(item, "imdb_id")?;
-    let stripped = raw.strip_prefix("tt").unwrap_or(&raw);
-    if !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_digit()) {
-        Some(stripped.to_owned())
-    } else {
-        None
-    }
-}
-
-fn numeric_tmdb_id(item: &MediaItem) -> Option<String> {
-    let raw = prop_text(item, "tmdb_id")?;
-    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
-        Some(raw)
-    } else {
-        None
-    }
-}
-
-fn encode_query_value(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum PendingOp {
+    OpenSubtitlesLogin,
+    OpenSubtitlesSearch,
+    OpenSubtitlesDownloadLink {
+        candidate: Candidate,
+    },
+    SubDlSearch,
+    SubsourceSearchMovie,
+    SubsourceGetMovie {
+        link_name: String,
+    },
+    SubsourceGetSub {
+        lang: String,
+        release_score: u32,
+        flags: Vec<String>,
+    },
+    SubvaultLookupShow,
+    SubvaultList {
+        lang: String,
+    },
+    JimakuSearchEntry,
+    JimakuListFiles,
+    AnimeToshoSearch,
+    BsPlayerLogin,
+    BsPlayerSearch,
+    AssrtSearch,
+    AssrtDetail,
+    WizdomSearch,
+    NapiprojektFetch,
+    ShooterFetch,
+    FetchFile {
+        candidate: Candidate,
+    },
 }
 
 fn desired_languages(target: &SidecarTarget) -> Vec<String> {
@@ -116,142 +104,174 @@ fn missing_languages(target: &SidecarTarget) -> Vec<String> {
         .collect()
 }
 
-fn build_search_url(target: &SidecarTarget, languages: &[String]) -> String {
-    let mut params: Vec<(&str, String)> = Vec::new();
-    params.push(("languages", languages.join(",")));
-
-    if let Some(hash) = &target.opensubtitles_hash
-        && hash.len() == 16
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        params.push(("moviehash", hash.to_ascii_lowercase()));
-    }
-
-    let is_show = target.media_type == "show";
-    if is_show {
-        if let Some(season) = target
-            .entity_path
-            .iter()
-            .find(|(k, _)| k == "season")
-            .map(|(_, v)| v.clone())
-        {
-            params.push(("season_number", season));
-        }
-        if let Some(episode) = target
-            .entity_path
-            .iter()
-            .find(|(k, _)| k == "episode")
-            .map(|(_, v)| v.clone())
-        {
-            params.push(("episode_number", episode));
-        }
-        if let Some(tmdb) = numeric_tmdb_id(&target.item) {
-            params.push(("parent_tmdb_id", tmdb));
-        } else if let Some(imdb) = numeric_imdb_id(&target.item) {
-            params.push(("parent_imdb_id", imdb));
-        } else {
-            params.push(("query", target.item.title.clone()));
-        }
-    } else if let Some(tmdb) = numeric_tmdb_id(&target.item) {
-        params.push(("tmdb_id", tmdb));
-    } else if let Some(imdb) = numeric_imdb_id(&target.item) {
-        params.push(("imdb_id", imdb));
-    } else {
-        params.push(("query", target.item.title.clone()));
-    }
-
-    let hi = annatarr_plugin_sdk::setting("hearing_impaired").unwrap_or_else(|| "include".into());
-    if matches!(hi.as_str(), "include" | "exclude" | "only") {
-        params.push(("hearing_impaired", hi));
-    }
-    let forced = annatarr_plugin_sdk::setting("forced").unwrap_or_else(|| "exclude".into());
-    if matches!(forced.as_str(), "include" | "exclude" | "only") {
-        params.push(("foreign_parts_only", forced));
-    }
-
-    let query = params
-        .into_iter()
-        .map(|(k, v)| format!("{k}={}", encode_query_value(&v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    format!("{API_BASE}/subtitles?{query}")
+fn alloc_id(state: &mut State) -> u32 {
+    let id = state.next_id;
+    state.next_id += 1;
+    id
 }
 
-fn infer_extension(file_name: Option<&str>) -> String {
-    let ext = file_name
-        .and_then(|n| n.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_else(|| "srt".to_owned());
-    if ALLOWED_EXTS.contains(&ext.as_str()) {
-        ext
-    } else {
-        "srt".to_owned()
+fn queue_req(
+    state: &mut State,
+    out_reqs: &mut Vec<SidecarHttpRequest>,
+    out_ops: &mut Vec<(u32, PendingOp)>,
+    mut req: SidecarHttpRequest,
+    op: PendingOp,
+) {
+    if out_reqs.len() >= MAX_REQ_PER_STEP {
+        return;
     }
-}
-
-fn pick_best_candidates(data: &Value, languages: &[String]) -> Vec<Pick> {
-    let Some(entries) = data["data"].as_array() else {
-        return Vec::new();
-    };
-    let mut picks = Vec::new();
-    for (idx, lang) in languages.iter().enumerate() {
-        let mut best: Option<(bool, u64, Pick)> = None;
-        for entry in entries {
-            let attrs = &entry["attributes"];
-            let Some(entry_lang) = attrs["language"].as_str() else {
-                continue;
-            };
-            if !entry_lang.eq_ignore_ascii_case(lang) {
-                continue;
-            }
-            let Some(first_file) = attrs["files"].as_array().and_then(|f| f.first()) else {
-                continue;
-            };
-            let Some(file_id) = first_file["file_id"].as_u64() else {
-                continue;
-            };
-            let hash_match = attrs["moviehash_match"].as_bool().unwrap_or(false);
-            let downloads = attrs["download_count"].as_u64().unwrap_or(0);
-            let mut flags = Vec::new();
-            if attrs["hearing_impaired"].as_bool().unwrap_or(false) {
-                flags.push("hi".to_owned());
-            }
-            if attrs["foreign_parts_only"].as_bool().unwrap_or(false) {
-                flags.push("forced".to_owned());
-            }
-            let candidate = Pick {
-                req_id: (idx as u32) + 1,
-                language: lang.clone(),
-                file_id,
-                extension: infer_extension(first_file["file_name"].as_str()),
-                flags,
-            };
-            let replace = match &best {
-                None => true,
-                Some((best_match, best_dl, _)) => {
-                    (hash_match, downloads) > (*best_match, *best_dl)
-                }
-            };
-            if replace {
-                best = Some((hash_match, downloads, candidate));
-            }
-        }
-        if let Some((_, _, pick)) = best {
-            picks.push(pick);
-        }
-    }
-    picks
+    let id = alloc_id(state);
+    req.id = id;
+    out_reqs.push(req);
+    out_ops.push((id, op));
 }
 
 fn encode_state(state: &State) -> Result<Vec<u8>, String> {
     serde_json::to_vec(state).map_err(|e| format!("failed to encode state: {e}"))
 }
 
-impl Guest for OpenSubtitles {
+fn pick_best_per_language(candidates: &[Candidate], languages: &[String]) -> Vec<Candidate> {
+    let mut winners = Vec::new();
+    for lang in languages {
+        let best = candidates
+            .iter()
+            .filter(|c| c.language.eq_ignore_ascii_case(lang))
+            .max_by_key(|c| c.sort_key())
+            .cloned();
+        if let Some(w) = best {
+            winners.push(w);
+        }
+    }
+    winners
+}
+
+fn build_download_req(id: u32, cand: &Candidate) -> Option<SidecarHttpRequest> {
+    let url = cand.download_url.as_ref()?.clone();
+    if !url.starts_with("https://") {
+        return None;
+    }
+    Some(SidecarHttpRequest {
+        id,
+        method: "GET".into(),
+        url,
+        headers: vec![("User-Agent".into(), USER_AGENT.into())],
+        body: None,
+        credentials: Vec::new(),
+        session_bearer: None,
+        cookies: Vec::new(),
+    })
+}
+
+fn initial_step(target: &SidecarTarget, missing: Vec<String>) -> SidecarStep {
+    let mut state = State {
+        languages: missing.clone(),
+        os_session_bearer: None,
+        os_download_requested: false,
+        fetch_started: false,
+        next_id: 1,
+        pending: Vec::new(),
+        candidates: Vec::new(),
+        completed: Vec::new(),
+    };
+    let mut reqs = Vec::new();
+    let mut ops = Vec::new();
+
+    if provider_enabled(target, ProviderId::OpenSubtitles) {
+        if providers::opensubtitles::can_login(target) {
+            let r = providers::opensubtitles::build_login_request(0);
+            queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::OpenSubtitlesLogin);
+        } else {
+            let r = providers::opensubtitles::build_search_request(0, target, &missing);
+            queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::OpenSubtitlesSearch);
+        }
+    }
+    if provider_enabled(target, ProviderId::SubDl) {
+        let r = providers::subdl::build_search_request(0, target, &missing);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::SubDlSearch);
+    }
+    if provider_enabled(target, ProviderId::Subsource) {
+        let r = providers::subsource::build_search_request(0, target);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::SubsourceSearchMovie);
+    }
+    if provider_enabled(target, ProviderId::Subvault) {
+        let r = providers::subvault::build_show_lookup_request(0, target);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::SubvaultLookupShow);
+    }
+    if provider_enabled(target, ProviderId::Jimaku)
+        && missing.iter().any(|l| l == "ja")
+    {
+        let r = providers::jimaku::build_entry_search_request(0, target);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::JimakuSearchEntry);
+    }
+    if provider_enabled(target, ProviderId::AnimeTosho) {
+        let r = providers::animetosho::build_search_request(0, target);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::AnimeToshoSearch);
+    }
+    if provider_enabled(target, ProviderId::BsPlayer) && target.opensubtitles_hash.is_some() {
+        let r = providers::bsplayer::build_login_request(0);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::BsPlayerLogin);
+    }
+    if provider_enabled(target, ProviderId::Assrt)
+        && missing.iter().any(|l| l.starts_with("zh") || l == "en")
+    {
+        let r = providers::assrt::build_search_request(0, target);
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::AssrtSearch);
+    }
+    if provider_enabled(target, ProviderId::Wizdom)
+        && missing.iter().any(|l| l == "he")
+        && let Some(r) = providers::wizdom::build_search_request(0, target)
+    {
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::WizdomSearch);
+    }
+    if provider_enabled(target, ProviderId::Napiprojekt)
+        && missing.iter().any(|l| l == "pl")
+        && let Some(r) = providers::napiprojekt::build_request(0, target)
+    {
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::NapiprojektFetch);
+    }
+    if provider_enabled(target, ProviderId::Shooter)
+        && let Some(r) = providers::shooter::build_request(0, target, &missing)
+    {
+        queue_req(&mut state, &mut reqs, &mut ops, r, PendingOp::ShooterFetch);
+    }
+
+    if reqs.is_empty() {
+        return SidecarStep::Done(Vec::new());
+    }
+    state.pending = ops;
+    match encode_state(&state) {
+        Ok(bytes) => SidecarStep::Need(SidecarNeedMore {
+            requests: reqs,
+            state: bytes,
+        }),
+        Err(e) => SidecarStep::Failed(e),
+    }
+}
+
+fn finalize_step(state: State) -> SidecarStep {
+    let files: Vec<SidecarFile> = state
+        .completed
+        .into_iter()
+        .map(|f| SidecarFile {
+            kind: AssetKind::Subtitle,
+            language: Some(f.language),
+            extension: f.extension,
+            qualifiers: f.flags,
+            content: f.content,
+        })
+        .collect();
+    if files.is_empty() && state.fetch_started {
+        SidecarStep::Failed("failed to download subtitle file content".into())
+    } else {
+        SidecarStep::Done(files)
+    }
+}
+
+impl Guest for Babel {
     fn describe_sidecar() -> SidecarCapability {
         SidecarCapability {
-            id: "opensubtitles".into(),
-            title: "OpenSubtitles".into(),
+            id: "babel".into(),
+            title: "Babel Subtitles".into(),
             media_types: vec!["movie".into(), "show".into()],
             kinds: vec![AssetKind::Subtitle],
         }
@@ -265,7 +285,7 @@ impl Guest for OpenSubtitles {
                 "help": "ISO language code requested when no override is supplied.",
                 "kind": "select",
                 "initial": "en",
-                "options": ["en", "es", "fr", "de", "it", "pt-pt", "pt-br", "nl", "pl", "ru", "ja", "ko", "zh-cn"]
+                "options": ["en", "es", "fr", "de", "it", "pt-pt", "pt-br", "nl", "pl", "ru", "ja", "ko", "zh-cn", "he", "ar"]
             },
             {
                 "name": "hearing_impaired",
@@ -282,7 +302,18 @@ impl Guest for OpenSubtitles {
                 "kind": "select",
                 "initial": "exclude",
                 "options": ["exclude", "include", "only"]
-            }
+            },
+            { "name": "enable_opensubtitles", "label": "OpenSubtitles", "kind": "toggle", "initial": "true" },
+            { "name": "enable_subdl", "label": "SubDL", "kind": "toggle", "initial": "true" },
+            { "name": "enable_subsource", "label": "Subsource", "kind": "toggle", "initial": "true" },
+            { "name": "enable_subvault", "label": "Subvault (Gestdown)", "kind": "toggle", "initial": "true" },
+            { "name": "enable_jimaku", "label": "Jimaku.cc (Japanese)", "kind": "toggle", "initial": "true" },
+            { "name": "enable_animetosho", "label": "AnimeTosho", "kind": "toggle", "initial": "true" },
+            { "name": "enable_bsplayer", "label": "BSplayer", "kind": "toggle", "initial": "true" },
+            { "name": "enable_assrt", "label": "Assrt (Chinese)", "kind": "toggle", "initial": "true" },
+            { "name": "enable_wizdom", "label": "Wizdom (Hebrew)", "kind": "toggle", "initial": "true" },
+            { "name": "enable_napiprojekt", "label": "Napiprojekt (Polish)", "kind": "toggle", "initial": "true" },
+            { "name": "enable_shooter", "label": "Shooter (Chinese/English)", "kind": "toggle", "initial": "true" }
         ])
         .to_string()
     }
@@ -293,7 +324,7 @@ impl Guest for OpenSubtitles {
 
     fn fetch_sidecars(
         target: SidecarTarget,
-        responses: Vec<HttpResponse>,
+        responses: Vec<SidecarHttpResponse>,
         state_bytes: Vec<u8>,
     ) -> SidecarStep {
         if !target.requested_kinds.is_empty()
@@ -307,156 +338,364 @@ impl Guest for OpenSubtitles {
             if missing.is_empty() {
                 return SidecarStep::Done(Vec::new());
             }
-            let url = build_search_url(&target, &missing);
-            let next_state = match encode_state(&State::Search { languages: missing }) {
-                Ok(s) => s,
-                Err(e) => return SidecarStep::Failed(e),
-            };
-            return SidecarStep::Need(SidecarNeedMore {
-                state: next_state,
-                requests: vec![SidecarHttpRequest {
-                    id: 1,
-                    method: "GET".into(),
-                    url,
-                    headers: vec![
-                        ("Accept".into(), "application/json".into()),
-                        ("User-Agent".into(), USER_AGENT.into()),
-                    ],
-                    body: None,
-                    credential: Some(CREDENTIAL.into()),
-                }],
-            });
+            return initial_step(&target, missing);
         }
 
-        let state: State = match serde_json::from_slice(&state_bytes) {
+        let mut state: State = match serde_json::from_slice(&state_bytes) {
             Ok(s) => s,
             Err(e) => return SidecarStep::Failed(format!("invalid state: {e}")),
         };
 
-        match state {
-            State::Search { languages } => {
-                let Some(resp) = responses.first() else {
-                    return SidecarStep::Failed("missing OpenSubtitles search response".into());
-                };
-                if resp.error.is_some() || resp.status != 200 {
-                    return SidecarStep::Failed(format!(
-                        "OpenSubtitles search failed (status {})",
-                        resp.status
-                    ));
-                }
-                let data: Value = match serde_json::from_slice(&resp.body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return SidecarStep::Failed(format!("invalid search JSON: {e}"));
+        let pending = std::mem::take(&mut state.pending);
+        let mut next_reqs = Vec::new();
+        let mut next_ops = Vec::new();
+
+        for (id, op) in pending {
+            let Some(resp) = responses.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            let ok = resp.error.is_none() && resp.status == 200;
+
+            match op {
+                PendingOp::OpenSubtitlesLogin => {
+                    if ok {
+                        state.os_session_bearer =
+                            providers::opensubtitles::parse_login_token(&resp.body);
                     }
-                };
-                let picks = pick_best_candidates(&data, &languages);
-                if picks.is_empty() {
-                    return SidecarStep::Done(Vec::new());
-                }
-                let requests = picks
-                    .iter()
-                    .map(|p| SidecarHttpRequest {
-                        id: p.req_id,
-                        method: "POST".into(),
-                        url: format!("{API_BASE}/download"),
-                        headers: vec![
-                            ("Accept".into(), "application/json".into()),
-                            ("Content-Type".into(), "application/json".into()),
-                            ("User-Agent".into(), USER_AGENT.into()),
-                        ],
-                        body: Some(
-                            serde_json::json!({ "file_id": p.file_id })
-                                .to_string()
-                                .into_bytes(),
-                        ),
-                        credential: Some(CREDENTIAL.into()),
-                    })
-                    .collect();
-                let next_state = match encode_state(&State::DownloadLinks { picks }) {
-                    Ok(s) => s,
-                    Err(e) => return SidecarStep::Failed(e),
-                };
-                SidecarStep::Need(SidecarNeedMore {
-                    requests,
-                    state: next_state,
-                })
-            }
-            State::DownloadLinks { picks } => {
-                let mut dl_requests = Vec::new();
-                let mut active_picks = Vec::new();
-                for pick in picks {
-                    let Some(resp) = responses.iter().find(|r| r.id == pick.req_id) else {
-                        continue;
-                    };
-                    if resp.error.is_some() || resp.status != 200 {
-                        continue;
-                    }
-                    let Ok(data) = serde_json::from_slice::<Value>(&resp.body) else {
-                        continue;
-                    };
-                    let Some(link) = data["link"].as_str().filter(|l| l.starts_with("https://"))
-                    else {
-                        continue;
-                    };
-                    dl_requests.push(SidecarHttpRequest {
-                        id: pick.req_id,
-                        method: "GET".into(),
-                        url: link.to_owned(),
-                        headers: vec![("User-Agent".into(), USER_AGENT.into())],
-                        body: None,
-                        credential: None,
-                    });
-                    active_picks.push(pick);
-                }
-                if dl_requests.is_empty() {
-                    return SidecarStep::Failed(
-                        "OpenSubtitles did not return any usable download links".into(),
+                    let r = providers::opensubtitles::build_search_request(
+                        0,
+                        &target,
+                        &state.languages,
+                    );
+                    queue_req(
+                        &mut state,
+                        &mut next_reqs,
+                        &mut next_ops,
+                        r,
+                        PendingOp::OpenSubtitlesSearch,
                     );
                 }
-                let next_state = match encode_state(&State::FetchFiles { picks: active_picks }) {
-                    Ok(s) => s,
-                    Err(e) => return SidecarStep::Failed(e),
-                };
-                SidecarStep::Need(SidecarNeedMore {
-                    requests: dl_requests,
-                    state: next_state,
-                })
-            }
-            State::FetchFiles { picks } => {
-                let mut files = Vec::new();
-                for pick in picks {
-                    let Some(resp) = responses.iter().find(|r| r.id == pick.req_id) else {
-                        continue;
-                    };
-                    if resp.error.is_some() || resp.status != 200 || resp.body.is_empty() {
-                        continue;
+                PendingOp::OpenSubtitlesSearch => {
+                    if ok {
+                        let found = providers::opensubtitles::parse_search_response(
+                            &resp.body,
+                            &target.file_name,
+                            &state.languages,
+                            state.os_session_bearer.as_deref(),
+                        );
+                        state.candidates.extend(found);
                     }
-                    files.push(SidecarFile {
-                        kind: AssetKind::Subtitle,
-                        language: Some(pick.language),
-                        extension: pick.extension,
-                        qualifiers: pick.flags,
-                        content: resp.body.clone(),
-                    });
                 }
-                if files.is_empty() {
-                    return SidecarStep::Failed("failed to download subtitle file content".into());
+                PendingOp::OpenSubtitlesDownloadLink { candidate } => {
+                    if ok
+                        && let Some(link) =
+                            providers::opensubtitles::parse_download_link(&resp.body)
+                    {
+                        let mut resolved = candidate;
+                        resolved.download_url = Some(link);
+                        if let Some(r) = build_download_req(0, &resolved) {
+                            state.fetch_started = true;
+                            queue_req(
+                                &mut state,
+                                &mut next_reqs,
+                                &mut next_ops,
+                                r,
+                                PendingOp::FetchFile {
+                                    candidate: resolved,
+                                },
+                            );
+                        }
+                    }
                 }
-                SidecarStep::Done(files)
+                PendingOp::SubDlSearch => {
+                    if ok {
+                        state.candidates.extend(providers::subdl::parse_search_response(
+                            &resp.body,
+                            &target.file_name,
+                            &state.languages,
+                        ));
+                    }
+                }
+                PendingOp::SubsourceSearchMovie => {
+                    if ok
+                        && let Some(link_name) =
+                            providers::subsource::parse_search_movie(&resp.body)
+                    {
+                        let r = providers::subsource::build_get_movie_request(
+                            0,
+                            &link_name,
+                            &state.languages,
+                        );
+                        queue_req(
+                            &mut state,
+                            &mut next_reqs,
+                            &mut next_ops,
+                            r,
+                            PendingOp::SubsourceGetMovie { link_name },
+                        );
+                    }
+                }
+                PendingOp::SubsourceGetMovie { link_name } => {
+                    if ok {
+                        let matches = providers::subsource::parse_get_movie(
+                            &resp.body,
+                            &target.file_name,
+                            &state.languages,
+                        );
+                        for lang in state.languages.clone() {
+                            if let Some((l, sub_id, score, flags)) =
+                                matches.iter().find(|m| m.0 == lang).cloned()
+                            {
+                                let r = providers::subsource::build_get_sub_request(
+                                    0, &link_name, &l, &sub_id,
+                                );
+                                queue_req(
+                                    &mut state,
+                                    &mut next_reqs,
+                                    &mut next_ops,
+                                    r,
+                                    PendingOp::SubsourceGetSub {
+                                        lang: l,
+                                        release_score: score,
+                                        flags,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                PendingOp::SubsourceGetSub {
+                    lang,
+                    release_score,
+                    flags,
+                } => {
+                    if ok
+                        && let Some(c) = providers::subsource::parse_get_sub_candidate(
+                            &resp.body,
+                            &lang,
+                            release_score,
+                            flags,
+                        )
+                    {
+                        state.candidates.push(c);
+                    }
+                }
+                PendingOp::SubvaultLookupShow => {
+                    if ok
+                        && let Some(uid) = providers::subvault::parse_show_unique_id(&resp.body)
+                    {
+                        for lang in state.languages.clone() {
+                            if let Some(r) = providers::subvault::build_subtitles_request(
+                                0, &uid, &target, &lang,
+                            ) {
+                                queue_req(
+                                    &mut state,
+                                    &mut next_reqs,
+                                    &mut next_ops,
+                                    r,
+                                    PendingOp::SubvaultList { lang },
+                                );
+                            }
+                        }
+                    }
+                }
+                PendingOp::SubvaultList { lang } => {
+                    if ok {
+                        state.candidates.extend(
+                            providers::subvault::parse_subtitles_response(
+                                &resp.body,
+                                &target.file_name,
+                                &lang,
+                            ),
+                        );
+                    }
+                }
+                PendingOp::JimakuSearchEntry => {
+                    if ok && let Some(entry_id) = providers::jimaku::parse_entry_id(&resp.body) {
+                        let (_, ep) = season_episode(&target);
+                        let r = providers::jimaku::build_files_request(0, entry_id, ep.as_deref());
+                        queue_req(
+                            &mut state,
+                            &mut next_reqs,
+                            &mut next_ops,
+                            r,
+                            PendingOp::JimakuListFiles,
+                        );
+                    }
+                }
+                PendingOp::JimakuListFiles => {
+                    if ok {
+                        state.candidates.extend(providers::jimaku::parse_files_response(
+                            &resp.body,
+                            &target.file_name,
+                        ));
+                    }
+                }
+                PendingOp::AnimeToshoSearch => {
+                    if ok {
+                        state.candidates.extend(
+                            providers::animetosho::parse_search_response(
+                                &resp.body,
+                                &target,
+                                &state.languages,
+                            ),
+                        );
+                    }
+                }
+                PendingOp::BsPlayerLogin => {
+                    if ok
+                        && let Some(token) = providers::bsplayer::parse_login_token(&resp.body)
+                        && let Some(r) = providers::bsplayer::build_search_request(
+                            0,
+                            &token,
+                            &target,
+                            &state.languages,
+                        )
+                    {
+                        queue_req(
+                            &mut state,
+                            &mut next_reqs,
+                            &mut next_ops,
+                            r,
+                            PendingOp::BsPlayerSearch,
+                        );
+                    }
+                }
+                PendingOp::BsPlayerSearch => {
+                    if ok {
+                        state.candidates.extend(
+                            providers::bsplayer::parse_search_response(
+                                &resp.body,
+                                &target.file_name,
+                                &state.languages,
+                            ),
+                        );
+                    }
+                }
+                PendingOp::AssrtSearch => {
+                    if ok {
+                        for sub_id in providers::assrt::parse_search_sub_ids(&resp.body) {
+                            let r = providers::assrt::build_detail_request(0, sub_id);
+                            queue_req(
+                                &mut state,
+                                &mut next_reqs,
+                                &mut next_ops,
+                                r,
+                                PendingOp::AssrtDetail,
+                            );
+                        }
+                    }
+                }
+                PendingOp::AssrtDetail => {
+                    if ok {
+                        state.candidates.extend(providers::assrt::parse_detail_response(
+                            &resp.body,
+                            &target.file_name,
+                            &state.languages,
+                        ));
+                    }
+                }
+                PendingOp::WizdomSearch => {
+                    if ok {
+                        state.candidates.extend(providers::wizdom::parse_search_response(
+                            &resp.body,
+                            &target.file_name,
+                        ));
+                    }
+                }
+                PendingOp::NapiprojektFetch => {
+                    if ok && let Some(c) = providers::napiprojekt::parse_response(&resp.body) {
+                        state.candidates.push(c);
+                    }
+                }
+                PendingOp::ShooterFetch => {
+                    if ok {
+                        state.candidates.extend(providers::shooter::parse_response(
+                            &resp.body,
+                            &state.languages,
+                        ));
+                    }
+                }
+                PendingOp::FetchFile { candidate } => {
+                    if ok
+                        && !resp.body.is_empty()
+                        && let Some((ext, bytes)) =
+                            archive::extract_subtitle_payload(&resp.body, &candidate.extension)
+                    {
+                        state.completed.push(CompletedFile {
+                            language: candidate.language,
+                            extension: ext,
+                            flags: candidate.flags,
+                            content: bytes,
+                        });
+                    }
+                }
             }
+        }
+
+        // If all search/login/detail phases finished and we haven't started fetching winners yet:
+        if next_reqs.is_empty() && !state.fetch_started && !state.os_download_requested {
+            let winners = pick_best_per_language(&state.candidates, &state.languages);
+            for winner in winners {
+                if let Some(content) = winner.direct_content.clone() {
+                    state.completed.push(CompletedFile {
+                        language: winner.language,
+                        extension: winner.extension,
+                        flags: winner.flags,
+                        content,
+                    });
+                } else if let Some(file_id) = winner.file_id
+                    && winner.download_url.is_none()
+                {
+                    state.os_download_requested = true;
+                    let r = providers::opensubtitles::build_download_link_request(
+                        0,
+                        file_id,
+                        winner.session_bearer.clone(),
+                    );
+                    queue_req(
+                        &mut state,
+                        &mut next_reqs,
+                        &mut next_ops,
+                        r,
+                        PendingOp::OpenSubtitlesDownloadLink { candidate: winner },
+                    );
+                } else if let Some(r) = build_download_req(0, &winner) {
+                    state.fetch_started = true;
+                    queue_req(
+                        &mut state,
+                        &mut next_reqs,
+                        &mut next_ops,
+                        r,
+                        PendingOp::FetchFile { candidate: winner },
+                    );
+                }
+            }
+        }
+
+        if next_reqs.is_empty() {
+            return finalize_step(state);
+        }
+
+        state.pending = next_ops;
+        match encode_state(&state) {
+            Ok(bytes) => SidecarStep::Need(SidecarNeedMore {
+                requests: next_reqs,
+                state: bytes,
+            }),
+            Err(e) => SidecarStep::Failed(e),
         }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-export_sidecar!(OpenSubtitles);
+export_sidecar!(Babel);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_movie_target(existing: Vec<ExistingSidecar>, langs: Vec<&str>) -> SidecarTarget {
+    fn base_target(hosts: Vec<&str>, creds: Vec<&str>, langs: Vec<&str>) -> SidecarTarget {
         SidecarTarget {
             media_type: "movie".into(),
             item: MediaItem {
@@ -478,158 +717,193 @@ mod tests {
             file_name: "Dune.2021.1080p.mkv".into(),
             size_bytes: 1_000_000,
             opensubtitles_hash: Some("0123456789abcdef".into()),
-            existing,
+            napiprojekt_hash: Some("0123456789abcdef0123456789abcdef".into()),
+            shooter_hash: Some("aa;bb;cc;dd".into()),
+            ed2k_hash: Some("deadbeef".into()),
+            allowed_hosts: hosts.into_iter().map(str::to_owned).collect(),
+            available_credentials: creds.into_iter().map(str::to_owned).collect(),
+            existing: vec![],
             requested_languages: langs.into_iter().map(str::to_owned).collect(),
             requested_kinds: vec![AssetKind::Subtitle],
         }
     }
 
-    #[test]
-    fn skips_when_requested_languages_already_exist() {
-        let target = sample_movie_target(
-            vec![ExistingSidecar {
-                kind: AssetKind::Subtitle,
-                language: Some("en".into()),
-                extension: "srt".into(),
-                qualifiers: vec![],
-            }],
-            vec!["en"],
-        );
-        let step = OpenSubtitles::fetch_sidecars(target, vec![], vec![]);
-        assert!(matches!(step, SidecarStep::Done(files) if files.is_empty()));
+    fn resp(id: u32, status: u16, body: Vec<u8>) -> SidecarHttpResponse {
+        SidecarHttpResponse {
+            id,
+            status,
+            headers: vec![],
+            body,
+            error: None,
+        }
     }
 
     #[test]
-    fn runs_full_three_round_flow_for_movie() {
-        let target = sample_movie_target(vec![], vec!["en"]);
-
-        // Round 1: search GET
-        let SidecarStep::Need(n1) = OpenSubtitles::fetch_sidecars(target.clone(), vec![], vec![])
-        else {
-            panic!("expected search need-more");
+    fn opensubtitles_vip_login_flow_attaches_session_bearer() {
+        let target = base_target(
+            vec!["api.opensubtitles.com", "dl.opensubtitles.com"],
+            vec![
+                "opensubtitles",
+                "opensubtitles_username",
+                "opensubtitles_password",
+            ],
+            vec!["en"],
+        );
+        let SidecarStep::Need(n1) = Babel::fetch_sidecars(target.clone(), vec![], vec![]) else {
+            panic!("expected login request");
         };
         assert_eq!(n1.requests.len(), 1);
-        assert_eq!(n1.requests[0].method, "GET");
-        assert!(n1.requests[0].url.contains("moviehash=0123456789abcdef"));
-        assert!(n1.requests[0].url.contains("tmdb_id=438631"));
-        assert_eq!(n1.requests[0].credential.as_deref(), Some("opensubtitles"));
+        assert!(n1.requests[0].url.ends_with("/login"));
+        assert_eq!(n1.requests[0].credentials.len(), 3);
 
-        // Round 2: pick best candidate (hash match wins over higher download count) -> POST /download
-        let search_body = serde_json::json!({
-            "data": [
-                {
-                    "attributes": {
-                        "language": "en",
-                        "download_count": 9000,
-                        "moviehash_match": false,
-                        "hearing_impaired": false,
-                        "foreign_parts_only": false,
-                        "files": [{ "file_id": 111, "file_name": "wrong.srt" }]
-                    }
-                },
-                {
-                    "attributes": {
-                        "language": "en",
-                        "download_count": 120,
-                        "moviehash_match": true,
-                        "hearing_impaired": true,
-                        "foreign_parts_only": false,
-                        "files": [{ "file_id": 222, "file_name": "Dune.2021.1080p.en.srt" }]
-                    }
-                }
-            ]
-        })
-        .to_string()
-        .into_bytes();
-        let SidecarStep::Need(n2) = OpenSubtitles::fetch_sidecars(
+        let SidecarStep::Need(n2) = Babel::fetch_sidecars(
             target.clone(),
-            vec![HttpResponse {
-                id: 1,
-                status: 200,
-                body: search_body,
-                error: None,
-            }],
+            vec![resp(n1.requests[0].id, 200, br#"{"token":"jwt-123"}"#.to_vec())],
             n1.state,
         ) else {
-            panic!("expected download link need-more");
+            panic!("expected search request");
         };
-        assert_eq!(n2.requests.len(), 1);
-        assert_eq!(n2.requests[0].method, "POST");
-        assert!(n2.requests[0].url.ends_with("/download"));
-        let body_json: Value = serde_json::from_slice(n2.requests[0].body.as_deref().unwrap()).unwrap();
-        assert_eq!(body_json["file_id"], 222);
+        assert!(n2.requests[0].url.contains("/subtitles?"));
 
-        // Round 3: GET signed download link without credential
-        let dl_json = serde_json::json!({
-            "link": "https://dl.opensubtitles.com/en/download/src-api/v1/222.srt"
+        let search = serde_json::json!({
+            "data": [{
+                "attributes": {
+                    "language": "en",
+                    "download_count": 50,
+                    "moviehash_match": true,
+                    "files": [{ "file_id": 99, "file_name": "Dune.2021.1080p.en.srt" }]
+                }
+            }]
         })
         .to_string()
         .into_bytes();
-        let SidecarStep::Need(n3) = OpenSubtitles::fetch_sidecars(
+        let SidecarStep::Need(n3) = Babel::fetch_sidecars(
             target.clone(),
-            vec![HttpResponse {
-                id: 1,
-                status: 200,
-                body: dl_json,
-                error: None,
-            }],
+            vec![resp(n2.requests[0].id, 200, search)],
             n2.state,
         ) else {
-            panic!("expected subtitle fetch need-more");
+            panic!("expected download link request");
         };
-        assert_eq!(n3.requests.len(), 1);
-        assert_eq!(n3.requests[0].method, "GET");
-        assert!(n3.requests[0].credential.is_none());
+        assert!(n3.requests[0].url.ends_with("/download"));
+        assert_eq!(n3.requests[0].session_bearer.as_deref(), Some("jwt-123"));
 
-        // Final: done with SidecarFile
-        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nDreams are messages from the deep.\n";
-        let SidecarStep::Done(files) = OpenSubtitles::fetch_sidecars(
-            target,
-            vec![HttpResponse {
-                id: 1,
-                status: 200,
-                body: srt.to_vec(),
-                error: None,
-            }],
+        let dl = serde_json::json!({ "link": "https://dl.opensubtitles.com/99.srt" })
+            .to_string()
+            .into_bytes();
+        let SidecarStep::Need(n4) = Babel::fetch_sidecars(
+            target.clone(),
+            vec![resp(n3.requests[0].id, 200, dl)],
             n3.state,
         ) else {
-            panic!("expected done with subtitle file");
+            panic!("expected file download");
+        };
+        assert_eq!(n4.requests[0].url, "https://dl.opensubtitles.com/99.srt");
+
+        let srt = b"1\n00:00:01,000 --> 00:00:02,000\nVIP sub\n";
+        let SidecarStep::Done(files) = Babel::fetch_sidecars(
+            target,
+            vec![resp(n4.requests[0].id, 200, srt.to_vec())],
+            n4.state,
+        ) else {
+            panic!("expected done");
         };
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].kind, AssetKind::Subtitle);
-        assert_eq!(files[0].language.as_deref(), Some("en"));
-        assert_eq!(files[0].extension, "srt");
-        assert_eq!(files[0].qualifiers, vec!["hi"]);
         assert_eq!(files[0].content, srt);
     }
 
     #[test]
-    fn builds_show_query_with_parent_ids_and_episode() {
-        let target = SidecarTarget {
-            media_type: "show".into(),
-            item: MediaItem {
-                id: 2,
-                title: "Andor".into(),
-                monitored: true,
-                properties: vec![Property {
-                    key: "imdb_id".into(),
-                    value: PropValue::Text("tt9253284".into()),
-                }],
-            },
-            entity_path: vec![
-                ("season".into(), "1".into()),
-                ("episode".into(), "3".into()),
-            ],
-            file_name: "Andor.S01E03.1080p.mkv".into(),
-            size_bytes: 500_000,
-            opensubtitles_hash: None,
-            existing: vec![],
-            requested_languages: vec!["en".into()],
-            requested_kinds: vec![AssetKind::Subtitle],
+    fn napiprojekt_returns_direct_base64_srt() {
+        let target = base_target(vec!["napiprojekt.pl"], vec![], vec!["pl"]);
+        let SidecarStep::Need(n1) = Babel::fetch_sidecars(target.clone(), vec![], vec![]) else {
+            panic!("expected napiprojekt POST");
         };
-        let url = build_search_url(&target, &["en".into()]);
-        assert!(url.contains("parent_imdb_id=9253284"));
-        assert!(url.contains("season_number=1"));
-        assert!(url.contains("episode_number=3"));
+        assert_eq!(n1.requests.len(), 1);
+        assert_eq!(n1.requests[0].url, "https://napiprojekt.pl/api/api-napiprojekt3.php");
+        let xml = b"<result><status>success</status><subtitles><content>SGVsbG8gUEw=</content></subtitles></result>";
+        let SidecarStep::Done(files) = Babel::fetch_sidecars(
+            target,
+            vec![resp(n1.requests[0].id, 200, xml.to_vec())],
+            n1.state,
+        ) else {
+            panic!("expected direct done");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].language.as_deref(), Some("pl"));
+        assert_eq!(files[0].content, b"Hello PL");
+    }
+
+    #[test]
+    fn skips_when_requested_languages_already_exist() {
+        let mut target = base_target(vec!["api.opensubtitles.com"], vec!["opensubtitles"], vec!["en"]);
+        target.existing.push(ExistingSidecar {
+            kind: AssetKind::Subtitle,
+            language: Some("en".into()),
+            extension: "srt".into(),
+            qualifiers: vec![],
+        });
+        assert!(matches!(
+            Babel::fetch_sidecars(target, vec![], vec![]),
+            SidecarStep::Done(files) if files.is_empty()
+        ));
+    }
+
+    #[test]
+    fn parses_all_provider_formats() {
+        let target = base_target(vec![], vec![], vec!["en", "ja", "he", "zh-cn"]);
+
+        // SubDL
+        let subdl_body = br#"{"subtitles":[{"lang":"english","release_name":"Dune.2021.1080p","url":"/123.zip","hi":true,"download_count":42}]}"#;
+        let subdl = providers::subdl::parse_search_response(subdl_body, &target.file_name, &target.languages_or_default());
+        assert_eq!(subdl.len(), 1);
+        assert_eq!(subdl[0].download_url.as_deref(), Some("https://dl.subdl.com/subtitle/123.zip"));
+
+        // Subvault
+        let sv_body = br#"{"matchingSubtitles":[{"subtitleId":"abc-1","version":"Dune.2021.1080p","hearingImpaired":false,"downloadCount":10}]}"#;
+        let sv = providers::subvault::parse_subtitles_response(sv_body, &target.file_name, "en");
+        assert_eq!(sv.len(), 1);
+        assert!(sv[0].download_url.as_deref().unwrap().contains("abc-1"));
+
+        // Jimaku
+        let jk_body = br#"[{"name":"ep01.ass","url":"https://jimaku.cc/files/ep01.ass"}]"#;
+        let jk = providers::jimaku::parse_files_response(jk_body, &target.file_name);
+        assert_eq!(jk.len(), 1);
+        assert_eq!(jk[0].extension, "ass");
+
+        // AnimeTosho
+        let at_body = br#"{"title":"Show 01","files":[{"filename":"Show.01.1080p.mkv","attachments":[{"type":"subtitle","lang":"eng","filename":"en.ass","url":"https://storage.animetosho.org/s/1"}]}]}"#;
+        let at = providers::animetosho::parse_search_response(at_body, &target, &["en".into()]);
+        assert_eq!(at.len(), 1);
+        assert!(at[0].hash_match);
+
+        // BSplayer SOAP
+        let bs_xml = br#"<response><item><subDownloadLink>https://api.bsplayer-subtitles.com/dl/1.gz</subDownloadLink><subLang>eng</subLang><subName>Dune.2021.1080p</subName><subFormat>srt</subFormat><subRating>5</subRating></item></response>"#;
+        let bs = providers::bsplayer::parse_search_response(bs_xml, &target.file_name, &["en".into()]);
+        assert_eq!(bs.len(), 1);
+
+        // Assrt
+        let assrt_body = br#"{"sub":{"subs":[{"id":1,"filename":"Dune.ass","native_name":"Dune","url":"https://api.assrt.net/dl/1.zip","vote_score":9}]}}"#;
+        let assrt = providers::assrt::parse_detail_response(assrt_body, &target.file_name, &["zh-cn".into()]);
+        assert_eq!(assrt.len(), 1);
+
+        // Wizdom
+        let wz_body = br#"[{"id":555,"versioname":"Dune.2021.1080p","score":8}]"#;
+        let wz = providers::wizdom::parse_search_response(wz_body, &target.file_name);
+        assert_eq!(wz.len(), 1);
+        assert_eq!(wz[0].language, "he");
+
+        // Shooter
+        let sh_body = br#"[{"Files":[{"Ext":"srt","Link":"https://www.shooter.cn/dl/1.srt"}]}]"#;
+        let sh = providers::shooter::parse_response(sh_body, &["zh-cn".into()]);
+        assert_eq!(sh.len(), 1);
+        assert_eq!(sh[0].language, "zh-cn");
+    }
+
+    trait LangsExt {
+        fn languages_or_default(&self) -> Vec<String>;
+    }
+    impl LangsExt for SidecarTarget {
+        fn languages_or_default(&self) -> Vec<String> {
+            desired_languages(self)
+        }
     }
 }

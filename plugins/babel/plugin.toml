@@ -1,15 +1,49 @@
 [plugin]
 name = "babel"
 api = "0.2"
-version = "0.1.0"
+version = "0.2.0"
 author = "A. R. R. Tolkien"
-description = "OpenSubtitles REST API v1 subtitle provider"
+description = "Multi-provider subtitle plugin (OpenSubtitles, SubDL, Subsource, Subvault, Jimaku, AnimeTosho, BSplayer, Assrt, Wizdom, Napiprojekt, Shooter)"
 
 [capabilities.sidecar]
-allow_hosts = ["api.opensubtitles.com", "www.opensubtitles.com", "dl.opensubtitles.com"]
-max_rounds = 4
-max_requests_per_step = 4
-max_response_bytes = 2000000
+allow_hosts = [
+    "api.opensubtitles.com",
+    "www.opensubtitles.com",
+    "dl.opensubtitles.com",
+    "api.subdl.com",
+    "dl.subdl.com",
+    "api.subsource.net",
+    "api.gestdown.info",
+    "jimaku.cc",
+    "feed.animetosho.org",
+    "storage.animetosho.org",
+    "api.bsplayer-subtitles.com",
+    "api.assrt.net",
+    "wizdom.xyz",
+    "napiprojekt.pl",
+    "www.shooter.cn",
+]
+max_rounds = 10
+max_requests_per_step = 16
+max_response_bytes = 5000000
 
 [credentials.opensubtitles]
 attach = "header:Api-Key"
+
+[credentials.opensubtitles_username]
+attach = "json-field:username"
+
+[credentials.opensubtitles_password]
+attach = "json-field:password"
+
+[credentials.subdl]
+attach = "query:api_key"
+
+[credentials.subsource]
+attach = "header:X-API-Key"
+
+[credentials.jimaku]
+attach = "bearer"
+
+[credentials.assrt]
+attach = "query:token"

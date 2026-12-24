@@ -179,7 +179,7 @@ macro_rules! export_plugin {
 pub mod discovery {
     wit_bindgen::generate!({
         path: "../../wit",
-        world: "discovery-plugin",
+        world: "filtered-discovery-plugin",
         pub_export_macro: true,
         export_macro_name: "export_discovery",
         default_bindings_module: "::annatarr_plugin_sdk::discovery",
@@ -197,6 +197,5 @@ pub mod sidecar {
         default_bindings_module: "::annatarr_plugin_sdk::sidecar",
         additional_derives: [Clone, PartialEq],
     });
-    pub use annatarr::plugin::enrich::FetchError;
     pub use annatarr::plugin::types::{PropValue, Property};
 }
