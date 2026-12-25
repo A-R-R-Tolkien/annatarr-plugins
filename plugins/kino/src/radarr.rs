@@ -24,7 +24,7 @@ where
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Rating {
-    #[serde(default, alias = "count")]
+    #[serde(default, alias = "count", alias = "Votes", alias = "votes")]
     count: Option<i64>,
     #[serde(default, alias = "value")]
     value: Option<f64>,
@@ -65,6 +65,8 @@ impl MovieRatings {
 enum RatingsField {
     List(Vec<Rating>),
     Map(MovieRatings),
+    #[allow(dead_code)]
+    Other(serde_json::Value),
 }
 
 impl RatingsField {
@@ -76,6 +78,7 @@ impl RatingsField {
                     .is_some_and(|o| o.eq_ignore_ascii_case(source))
             }),
             Self::Map(map) => map.by_source(source),
+            Self::Other(_) => None,
         }
     }
 }
@@ -226,7 +229,12 @@ pub struct MovieCredits {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SearchMovie {
-    #[serde(rename = "TmdbId", alias = "tmdbId")]
+    #[serde(
+        default,
+        rename = "TmdbId",
+        alias = "tmdbId",
+        deserialize_with = "deserialize_null_default"
+    )]
     id: u64,
     #[serde(
         default,
@@ -288,14 +296,21 @@ struct Movie {
         default,
         rename = "YoutubeTrailerId",
         alias = "youtubeTrailerId",
-        alias = "YoutubeTrailer"
+        alias = "YoutubeTrailer",
+        alias = "youtubeTrailer"
     )]
     youtube_trailer: Option<YoutubeId>,
     #[serde(alias = "runtime")]
     runtime: Option<i64>,
     #[serde(default, alias = "homepage")]
     homepage: Option<String>,
-    #[serde(alias = "inCinema", alias = "InCinemas", alias = "PremierDate")]
+    #[serde(
+        alias = "inCinema",
+        alias = "InCinemas",
+        alias = "inCinemas",
+        alias = "PremierDate",
+        alias = "premierDate"
+    )]
     in_cinema: Option<String>,
     #[serde(alias = "premier")]
     premier: Option<String>,
@@ -404,7 +419,9 @@ impl Movie {
 }
 
 fn tmdb_image_path(url: &str) -> Option<&str> {
-    let path = url.strip_prefix(Image::PREFIX)?;
+    let path = url
+        .strip_prefix(Image::PREFIX)
+        .or_else(|| url.strip_prefix("http://image.tmdb.org/t/p/"))?;
     path.find('/').map(|index| &path[index..])
 }
 
@@ -422,13 +439,7 @@ impl Image {
         if !self.kind.as_deref()?.eq_ignore_ascii_case(kind) {
             return None;
         }
-        
-        let path = self
-            .url
-            .as_deref()?
-            .strip_prefix(Image::PREFIX)?;
-
-        path.find('/').map(|index| &path[index..])
+        tmdb_image_path(self.url.as_deref()?)
     }
 }
 
@@ -482,10 +493,11 @@ impl MovieMetadataProvider for RadarrMovie {
 
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
         let movies: Vec<SearchMovie> = serde_json::from_slice(body)
-            .map_err(|err| format!("Invalid metadata response: {err}"))?;
+            .map_err(|err| format!("Invalid Radarr search response: {err}"))?;
         Ok(SearchPage {
             hits: movies
                 .into_iter()
+                .filter(|m| m.id > 0)
                 .map(|m| SearchHit {
                     id: m.id,
                     title: m.title,
@@ -498,7 +510,7 @@ impl MovieMetadataProvider for RadarrMovie {
 
     fn parse_details(&self, body: &[u8]) -> Result<MovieDetails, String> {
         let movie: Movie = serde_json::from_slice(body)
-            .map_err(|err| format!("Invalid metadata response: {err}"))?;
+            .map_err(|err| format!("Invalid Radarr details response: {err}"))?;
         let language = ENABLE_TRANSLATIONS
             .then(|| annatarr_plugin_sdk::setting("language").filter(|v| v != "provider"))
             .flatten();
@@ -530,7 +542,7 @@ impl MovieMetadataProvider for RadarrMovie {
                     (|p: &People| p.job.as_deref()) as fn(&People) -> Option<&str>,
                 ),
             ] {
-                for person in rows.iter().take(30) {
+                for person in rows.iter().filter(|p| !p.name.trim().is_empty()).take(30) {
                     let profile_path = person
                         .images
                         .iter()
@@ -979,8 +991,8 @@ mod tests {
         }"#;
         let details = provider.parse_details(nested_nulls_payload).unwrap();
         assert_eq!(details.tmdb_id, 389);
-        assert_eq!(details.credits.len(), 2);
-        assert_eq!(details.credits[1].name, "Sidney Lumet");
-        assert_eq!(details.credits[1].profile_path, None);
+        assert_eq!(details.credits.len(), 1);
+        assert_eq!(details.credits[0].name, "Sidney Lumet");
+        assert_eq!(details.credits[0].profile_path, None);
     }
 }

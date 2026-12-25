@@ -86,7 +86,7 @@ impl MediaPlugin for ShowPlugin {
     ) -> annatarr_plugin_sdk::Step {
         match annatarr_plugin_sdk::setting("metadata_provider").as_deref() {
             Some("tvmaze") => TvMazeShow.step(item, state, responses),
-            Some(source @ ("sonarr" | "custom")) => {
+            Some(source @ ("sonarr" | "skyhook" | "custom")) => {
                 SkyhookShow::new(source == "custom").step(item, state, responses)
             }
             _ => TmdbShow::from_settings().step(item, state, responses),

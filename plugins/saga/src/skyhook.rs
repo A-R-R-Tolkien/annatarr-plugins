@@ -6,33 +6,77 @@ use crate::metadata::{
 };
 use crate::provider;
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn date_prefix(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    trimmed.get(..10).map(str::to_owned).or_else(|| {
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Search {
+    #[serde(
+        default,
+        alias = "TvdbId",
+        deserialize_with = "deserialize_null_default"
+    )]
     tvdb_id: u64,
+    #[serde(
+        default,
+        alias = "Title",
+        deserialize_with = "deserialize_null_default"
+    )]
     title: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Episode {
-    season_number: u32,
+    #[serde(default, alias = "SeasonNumber")]
+    season_number: Option<u32>,
+    #[serde(default, alias = "EpisodeNumber")]
     episode_number: Option<u32>,
+    #[serde(default, alias = "Title")]
     title: Option<String>,
+    #[serde(default, alias = "AirDate")]
     air_date: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Skyhook {
+    #[serde(alias = "TvdbId")]
     tvdb_id: u64,
+    #[serde(default, alias = "TmdbId")]
     tmdb_id: Option<u64>,
+    #[serde(default, alias = "Overview")]
     overview: Option<String>,
+    #[serde(default, alias = "Status")]
     status: Option<String>,
+    #[serde(default, alias = "FirstAired")]
     first_aired: Option<String>,
+    #[serde(default, alias = "Network")]
     network: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        alias = "Genres",
+        deserialize_with = "deserialize_null_default"
+    )]
     genres: Vec<String>,
+    #[serde(
+        default,
+        alias = "Episodes",
+        deserialize_with = "deserialize_null_default"
+    )]
     episodes: Vec<Episode>,
 }
 
@@ -93,10 +137,11 @@ impl ShowMetadataProvider for SkyhookShow {
     }
 
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
-        let shows: Vec<Search> =
-            serde_json::from_slice(body).map_err(|_| "Invalid metadata response".to_owned())?;
+        let shows: Vec<Search> = serde_json::from_slice(body)
+            .map_err(|err| format!("Invalid metadata response: {err}"))?;
         let hits = shows
             .into_iter()
+            .filter(|s| s.tvdb_id > 0 && !s.title.trim().is_empty())
             .map(|s| SearchHit {
                 id: s.tvdb_id,
                 names: vec![s.title],
@@ -109,19 +154,24 @@ impl ShowMetadataProvider for SkyhookShow {
     }
 
     fn parse_details(&self, body: &[u8]) -> Result<ShowDetails, String> {
-        let show: Skyhook =
-            serde_json::from_slice(body).map_err(|_| "Invalid metadata response".to_owned())?;
+        let show: Skyhook = serde_json::from_slice(body)
+            .map_err(|err| format!("Invalid metadata response: {err}"))?;
         let episodes = show
             .episodes
             .into_iter()
             .filter_map(|e| {
                 Some(EpisodeEntry {
-                    season: e.season_number,
+                    season: e.season_number?,
                     episode: e.episode_number?,
-                    name: e.title,
-                    air_date: e.air_date,
+                    name: e.title.filter(|s| !s.is_empty()),
+                    air_date: e.air_date.and_then(date_prefix),
                 })
             })
+            .collect();
+        let genres = show
+            .genres
+            .into_iter()
+            .filter(|g| !g.trim().is_empty())
             .collect();
         Ok(ShowDetails {
             id: show.tvdb_id,
@@ -129,11 +179,67 @@ impl ShowMetadataProvider for SkyhookShow {
             tmdb_id: show.tmdb_id.filter(|v| *v > 0),
             overview: show.overview,
             status: show.status,
-            first_air_date: show.first_aired,
+            first_air_date: show.first_aired.and_then(date_prefix),
             network: show.network,
-            genres: show.genres,
+            genres,
             episodes,
             ..ShowDetails::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_search_and_details_with_null_or_missing_fields() {
+        let provider = SkyhookShow::new(false);
+
+        let search_body = br#"[
+            {"tvdbId": 81189, "title": "Breaking Bad"},
+            {"tvdbId": null, "title": "Missing ID"},
+            {"tvdbId": 99999, "title": null}
+        ]"#;
+        let page = provider.parse_search(search_body).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].id, 81189);
+        assert_eq!(page.hits[0].names, vec!["Breaking Bad"]);
+
+        let details_nulls = br#"{
+            "tvdbId": 81189,
+            "tmdbId": 1396,
+            "overview": "A chemistry teacher...",
+            "status": "Ended",
+            "firstAired": "2008-01-20T00:00:00Z",
+            "network": "AMC",
+            "genres": null,
+            "episodes": null
+        }"#;
+        let details = provider.parse_details(details_nulls).unwrap();
+        assert_eq!(details.tvdb_id, Some(81189));
+        assert_eq!(details.tmdb_id, Some(1396));
+        assert_eq!(details.first_air_date.as_deref(), Some("2008-01-20"));
+        assert_eq!(details.network.as_deref(), Some("AMC"));
+        assert!(details.genres.is_empty());
+        assert!(details.episodes.is_empty());
+
+        let details_missing_episodes = br#"{
+            "TvdbId": 81189,
+            "Overview": "PascalCase payload",
+            "FirstAired": "2008-01-20",
+            "Genres": ["Drama", "Crime", ""],
+            "Episodes": [
+                {"SeasonNumber": null, "EpisodeNumber": 1, "Title": "Bad"},
+                {"SeasonNumber": 1, "EpisodeNumber": 1, "Title": "Pilot", "AirDate": "2008-01-20T00:00:00Z"}
+            ]
+        }"#;
+        let details = provider.parse_details(details_missing_episodes).unwrap();
+        assert_eq!(details.genres, vec!["Drama", "Crime"]);
+        assert_eq!(details.episodes.len(), 1);
+        assert_eq!(details.episodes[0].season, 1);
+        assert_eq!(details.episodes[0].episode, 1);
+        assert_eq!(details.episodes[0].name.as_deref(), Some("Pilot"));
+        assert_eq!(details.episodes[0].air_date.as_deref(), Some("2008-01-20"));
     }
 }
