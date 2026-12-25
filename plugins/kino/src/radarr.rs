@@ -526,6 +526,7 @@ impl MovieMetadataProvider for RadarrMovie {
             .map(str::to_owned);
         let tmdb_rating = movie.rating("Tmdb").and_then(|r| r.value);
         let imdb_rating = movie.rating("Imdb").and_then(|r| r.value);
+        let rotten_tomatoes_rating = movie.rating("RottenTomatoes").and_then(|r| r.value);
         let tmdb_votes = movie.rating("Tmdb").and_then(|r| r.count);
 
         let mut credits = Vec::new();
@@ -590,6 +591,7 @@ impl MovieMetadataProvider for RadarrMovie {
             tmdb_rating,
             tmdb_votes,
             imdb_rating,
+            rotten_tomatoes_rating,
             credits,
             genres,
             certifications,
@@ -744,6 +746,10 @@ mod tests {
             annatarr_plugin_sdk::get_real(&props, "imdb_rating"),
             Some(8.7)
         );
+        assert_eq!(
+            annatarr_plugin_sdk::get_real(&props, "rotten_tomatoes_rating"),
+            Some(83.0)
+        );
         assert_eq!(get_int(&props, "tmdb_votes"), Some(25000));
         assert_eq!(
             annatarr_plugin_sdk::get_strings(&props, "genres"),
@@ -787,7 +793,8 @@ mod tests {
             "TmdbId": 603,
             "Title": "The Matrix",
             "Ratings": [
-                { "Count": 10774, "Value": 8.582, "Origin": "Tmdb", "Type": "User" }
+                { "Count": 10774, "Value": 8.582, "Origin": "Tmdb", "Type": "User" },
+                { "Count": 210, "Value": 96, "Origin": "RottenTomatoes", "Type": "User" }
             ]
         }"#;
 
@@ -814,6 +821,10 @@ mod tests {
             Some(8.582)
         );
         assert_eq!(annatarr_plugin_sdk::get_real(&props, "imdb_rating"), None);
+        assert_eq!(
+            annatarr_plugin_sdk::get_real(&props, "rotten_tomatoes_rating"),
+            Some(96.0)
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub const UI: &str = r#"{
       "fields": [
         "year",
         "runtime",
+        "studio",
         "overview"
       ]
     }
@@ -80,6 +81,15 @@ pub fn describe() -> MediaSchema {
             FieldDef {
                 name: "imdb_rating".into(),
                 label: "IMDb rating".into(),
+                kind: "real".into(),
+                required: false,
+                searchable: false,
+                group: None,
+                widget: None,
+            },
+            FieldDef {
+                name: "rotten_tomatoes_rating".into(),
+                label: "Rotten Tomatoes".into(),
                 kind: "real".into(),
                 required: false,
                 searchable: false,

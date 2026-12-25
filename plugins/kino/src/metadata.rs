@@ -66,6 +66,7 @@ pub(crate) struct MovieDetails {
     pub tmdb_rating: Option<f64>,
     pub tmdb_votes: Option<i64>,
     pub imdb_rating: Option<f64>,
+    pub rotten_tomatoes_rating: Option<f64>,
     pub credits: Vec<CreditEntry>,
     pub reviews: Vec<String>,
     pub genres: Vec<String>,
@@ -100,6 +101,9 @@ impl MovieDetails {
         }
         if let Some(value) = self.imdb_rating {
             props = props.real("imdb_rating", value);
+        }
+        if let Some(value) = self.rotten_tomatoes_rating {
+            props = props.real("rotten_tomatoes_rating", value);
         }
         if let Some(value) = self.tmdb_votes {
             props = props.int("tmdb_votes", value);
