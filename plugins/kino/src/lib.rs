@@ -582,7 +582,7 @@ mod tests {
         let (preview, requests) = EnrichReplayHarness::run::<MoviePlugin, _>(&item, 3, |req| {
             assert!(
                 req.url
-                    .ends_with("/movie/438631?append_to_response=reviews,credits")
+                    .ends_with("/movie/438631?append_to_response=reviews,credits,release_dates,videos")
             );
             HttpResponse {
                 id: req.id,
@@ -614,7 +614,7 @@ mod tests {
                     body: br#"{"results":[{"id":438631,"title":"Dune","release_date":"2021-10-22"}]}"#.to_vec(),
                     error: None,
                 }
-            } else if req.url.contains("/movie/438631?append_to_response=reviews,credits") {
+            } else if req.url.contains("/movie/438631?append_to_response=reviews,credits,release_dates,videos") {
                 HttpResponse {
                     id: req.id,
                     status: 200,
@@ -639,7 +639,7 @@ mod tests {
         assert_eq!(requests[1].round, 1);
         assert_eq!(
             requests[1].request.url,
-            "https://api.themoviedb.org/3/movie/438631?append_to_response=reviews,credits"
+            "https://api.themoviedb.org/3/movie/438631?append_to_response=reviews,credits,release_dates,videos"
         );
 
         assert_eq!(get_text(&props, "tmdb_id"), Some("438631"));

@@ -2,9 +2,42 @@ use annatarr_plugin_sdk::{
     EnrichStageOutcome, EnrichState, HttpRequest, HttpResponse, MediaItem, Property,
     PropertyBuilder, Step, get_int, normalize_title,
 };
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::movie_title;
 use crate::provider::{self, Stage};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct YoutubeId {
+    id: String,
+}
+
+impl YoutubeId {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self { id: id.into() }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.id
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://www.youtube.com/watch?v={}", self.id)
+    }
+}
+
+impl std::fmt::Display for YoutubeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "https://www.youtube.com/watch?v={}", self.id)
+    }
+}
+
+impl Serialize for YoutubeId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self) // uses Display, avoids an intermediate String
+    }
+}
 
 pub(crate) struct SearchHit {
     pub id: u64,

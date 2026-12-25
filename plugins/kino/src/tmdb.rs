@@ -1,8 +1,10 @@
 use annatarr_plugin_sdk::{HttpRequest, MediaItem, get_int};
 use serde::Deserialize;
 
+use crate::certifications::MovieCertification;
 use crate::metadata::{
-    CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit, SearchPage, url_encode_query,
+    CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit, SearchPage, YoutubeId,
+    url_encode_query,
 };
 use crate::movie_title;
 
@@ -27,6 +29,51 @@ impl TmdbSearchResult {
 }
 
 #[derive(Debug, Deserialize)]
+struct TmdbNamed {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbReleaseDates {
+    #[serde(default)]
+    results: Vec<TmdbReleaseCountry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbReleaseCountry {
+    iso_3166_1: String,
+    #[serde(default)]
+    release_dates: Vec<TmdbReleaseEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbReleaseEntry {
+    #[serde(default)]
+    certification: String,
+    #[serde(default, rename = "type")]
+    release_type: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbVideos {
+    #[serde(default)]
+    results: Vec<TmdbVideo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbVideo {
+    #[serde(default)]
+    site: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    official: bool,
+    #[serde(default)]
+    key: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct TmdbDetailsResponse {
     id: u64,
     #[serde(default)]
@@ -39,6 +86,14 @@ struct TmdbDetailsResponse {
     backdrop_path: Option<String>,
     vote_average: Option<f64>,
     vote_count: Option<i64>,
+    #[serde(default)]
+    genres: Vec<TmdbNamed>,
+    #[serde(default)]
+    production_companies: Vec<TmdbNamed>,
+    #[serde(default)]
+    homepage: Option<String>,
+    release_dates: Option<TmdbReleaseDates>,
+    videos: Option<TmdbVideos>,
     reviews: Option<serde_json::Value>,
     credits: Option<serde_json::Value>,
     #[serde(default)]
@@ -52,10 +107,21 @@ pub struct TmdbMovie {
 }
 
 impl TmdbMovie {
+    const BASE_URL: &'static str = "https://api.themoviedb.org/3";
+
     pub fn from_settings() -> Self {
         Self {
             language: annatarr_plugin_sdk::setting("language").filter(|v| v != "provider"),
         }
+    }
+
+    fn url(&self, path: String) -> String {
+        let mut url = format!("{}/{path}", Self::BASE_URL);
+        if let Some(lang) = &self.language {
+            url.push(if path.contains('?') { '&' } else { '?' });
+            url.push_str(&format!("language={}", url_encode_query(lang)));
+        }
+        url
     }
 }
 
@@ -74,26 +140,17 @@ impl MovieMetadataProvider for TmdbMovie {
     }
 
     fn search_url(&self, item: &MediaItem) -> String {
-        let mut url = format!(
-            "https://api.themoviedb.org/3/search/movie?query={}",
-            url_encode_query(movie_title(item))
-        );
+        let mut path = format!("search/movie?query={}", url_encode_query(movie_title(item)));
         if let Some(year) = get_int(&item.properties, "year") {
-            url.push_str(&format!("&year={year}"));
+            path.push_str(&format!("&year={year}"));
         }
-        if let Some(lang) = &self.language {
-            url.push_str(&format!("&language={}", url_encode_query(lang)));
-        }
-        url
+        self.url(path)
     }
 
     fn details_url(&self, id: u64) -> String {
-        let mut url =
-            format!("https://api.themoviedb.org/3/movie/{id}?append_to_response=reviews,credits");
-        if let Some(lang) = &self.language {
-            url.push_str(&format!("&language={}", url_encode_query(lang)));
-        }
-        url
+        self.url(format!(
+            "movie/{id}?append_to_response=reviews,credits,release_dates,videos"
+        ))
     }
 
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
@@ -166,6 +223,61 @@ impl MovieMetadataProvider for TmdbMovie {
             }
         }
 
+        let genres = details
+            .genres
+            .into_iter()
+            .filter_map(|g| {
+                let name = g.name.trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            })
+            .collect();
+
+        let studio = details.production_companies.into_iter().find_map(|c| {
+            let name = c.name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        });
+
+        let certifications = details
+            .release_dates
+            .into_iter()
+            .flat_map(|rd| rd.results)
+            .filter_map(|country| {
+                let non_empty = |e: &TmdbReleaseEntry| !e.certification.trim().is_empty();
+                let best = country
+                    .release_dates
+                    .iter()
+                    .find(|e| e.release_type == Some(3) && non_empty(e))
+                    .or_else(|| {
+                        country
+                            .release_dates
+                            .iter()
+                            .find(|e| e.release_type == Some(2) && non_empty(e))
+                    })
+                    .or_else(|| country.release_dates.iter().find(|e| non_empty(e)))?;
+                MovieCertification::parse(&country.iso_3166_1, &best.certification).to_code()
+            })
+            .collect();
+
+        let youtube_trailer = details.videos.and_then(|videos| {
+            let mut fallback = None;
+            for video in videos.results {
+                let key = video.key.trim();
+                if !video.site.eq_ignore_ascii_case("YouTube")
+                    || !video.kind.eq_ignore_ascii_case("Trailer")
+                    || key.is_empty()
+                {
+                    continue;
+                }
+                if video.official {
+                    return Some(YoutubeId::new(key).url());
+                }
+                if fallback.is_none() {
+                    fallback = Some(YoutubeId::new(key).url());
+                }
+            }
+            fallback
+        });
+
         Ok(MovieDetails {
             tmdb_id: details.id,
             imdb_id: details.imdb_id,
@@ -175,6 +287,11 @@ impl MovieMetadataProvider for TmdbMovie {
             tmdb_votes: details.vote_count,
             credits,
             reviews,
+            genres,
+            certifications,
+            studio,
+            youtube_trailer,
+            homepage: details.homepage,
             runtime: details.runtime,
             overview: details.overview,
             release_date: details.release_date,
@@ -184,5 +301,95 @@ impl MovieMetadataProvider for TmdbMovie {
 
     fn ambiguous_match_error(&self) -> String {
         "No unique movie match. Choose a match manually.".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_genres_studio_homepage_certifications_and_trailer() {
+        let body = br#"{
+            "id": 438631,
+            "genres": [
+                {"id": 878, "name": "Science Fiction"},
+                {"id": 12, "name": "  Adventure  "},
+                {"id": 0, "name": "   "}
+            ],
+            "production_companies": [
+                {"name": ""},
+                {"name": "Legendary Pictures"},
+                {"name": "Villeneuve Films"}
+            ],
+            "homepage": "https://www.dunemovie.com/",
+            "release_dates": {
+                "results": [
+                    {
+                        "iso_3166_1": "US",
+                        "release_dates": [
+                            {"certification": "NR", "type": 1},
+                            {"certification": "PG-13", "type": 3},
+                            {"certification": "PG", "type": 2}
+                        ]
+                    },
+                    {
+                        "iso_3166_1": "fi",
+                        "release_dates": [
+                            {"certification": "", "type": 3},
+                            {"certification": "12", "type": 2}
+                        ]
+                    },
+                    {
+                        "iso_3166_1": "GB",
+                        "release_dates": [
+                            {"certification": "   ", "type": 3}
+                        ]
+                    },
+                    {
+                        "iso_3166_1": "DE",
+                        "release_dates": [
+                            {"certification": "12", "type": 4}
+                        ]
+                    }
+                ]
+            },
+            "videos": {
+                "results": [
+                    {"site": "Vimeo", "type": "Trailer", "official": true, "key": "vimeo123"},
+                    {"site": "YouTube", "type": "Teaser", "official": true, "key": "teaser1"},
+                    {"site": "YouTube", "type": "Trailer", "official": false, "key": "unofficial1"},
+                    {"site": "youtube", "type": "trailer", "official": true, "key": "  n9xhJrPXop4  "}
+                ]
+            }
+        }"#;
+
+        let details = TmdbMovie::from_settings().parse_details(body).unwrap();
+        assert_eq!(details.genres, vec!["Science Fiction", "Adventure"]);
+        assert_eq!(details.studio.as_deref(), Some("Legendary Pictures"));
+        assert_eq!(details.homepage.as_deref(), Some("https://www.dunemovie.com/"));
+        assert_eq!(details.certifications, vec!["US:PG-13", "FI:K-12", "DE:12"]);
+        assert_eq!(
+            details.youtube_trailer.as_deref(),
+            Some("https://www.youtube.com/watch?v=n9xhJrPXop4")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_unofficial_youtube_trailer() {
+        let body = br#"{
+            "id": 1,
+            "videos": {
+                "results": [
+                    {"site": "YouTube", "type": "Trailer", "official": false, "key": "abc123"}
+                ]
+            }
+        }"#;
+
+        let details = TmdbMovie::from_settings().parse_details(body).unwrap();
+        assert_eq!(
+            details.youtube_trailer.as_deref(),
+            Some("https://www.youtube.com/watch?v=abc123")
+        );
     }
 }

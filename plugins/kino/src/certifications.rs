@@ -600,10 +600,10 @@ define_cert_enum! {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawCertification {
-    #[serde(alias = "country")]
-    country: String,
+    #[serde(default, alias = "country")]
+    country: Option<String>,
     #[serde(default, alias = "certification")]
-    certification: String,
+    certification: Option<String>,
 }
 
 /// Movie age/content certification paired with its country's rating system.
@@ -662,8 +662,18 @@ pub enum MovieCertification {
 
 impl From<RawCertification> for MovieCertification {
     fn from(raw: RawCertification) -> Self {
-        let country = raw.country.trim().to_ascii_uppercase();
-        let cert = raw.certification.trim();
+        Self::parse(
+            raw.country.as_deref().unwrap_or_default(),
+            raw.certification.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+impl MovieCertification {
+    /// Parses a country code and raw certification string into a typed certification.
+    pub fn parse(country: &str, certification: &str) -> Self {
+        let country = country.trim().to_ascii_uppercase();
+        let cert = certification.trim();
         match country.as_str() {
             "AU" => Self::AU(AuCertification::parse(cert)),
             "BR" => Self::BR(BrCertification::parse(cert)),
@@ -715,9 +725,17 @@ impl From<RawCertification> for MovieCertification {
             },
         }
     }
-}
 
-impl MovieCertification {
+    /// Formats the certification as `"COUNTRY:CERT"`, or returns `None` if either part is empty.
+    pub fn to_code(&self) -> Option<String> {
+        let country = self.country();
+        let cert = self.as_str();
+        if country.is_empty() || cert.is_empty() {
+            return None;
+        }
+        Some(format!("{country}:{cert}"))
+    }
+
     /// Returns the ISO 3166-1 alpha-2 country code.
     pub fn country(&self) -> &str {
         match self {
@@ -969,5 +987,19 @@ mod tests {
         assert_eq!(certs[2].rating_system(), Some("OFLC"));
         assert_eq!(certs[3].rating_system(), None);
         assert_eq!(certs[4].as_str(), "Approved");
+    }
+
+    #[test]
+    fn parses_and_formats_certification_codes() {
+        assert_eq!(
+            MovieCertification::parse("fi", " 12 ").to_code().as_deref(),
+            Some("FI:K-12")
+        );
+        assert_eq!(
+            MovieCertification::parse("us", "pg-13").to_code().as_deref(),
+            Some("US:PG-13")
+        );
+        assert_eq!(MovieCertification::parse("US", "").to_code(), None);
+        assert_eq!(MovieCertification::parse("  ", "PG").to_code(), None);
     }
 }

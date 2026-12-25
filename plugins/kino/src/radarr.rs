@@ -1,16 +1,25 @@
 use annatarr_plugin_sdk::HttpRequest;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::Deserialize;
 
 use super::*;
 use crate::certifications::MovieCertification;
 use crate::metadata::{
-    CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit, SearchPage, url_encode_query,
+    CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit, SearchPage, YoutubeId,
+    url_encode_query,
 };
 use crate::provider;
 
 /// Set to `true` to apply localized overview and poster from `Translations`
 /// when the `language` plugin setting is configured.
 const ENABLE_TRANSLATIONS: bool = false;
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -126,7 +135,7 @@ impl Genres {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub enum ImageType {
     #[serde(alias = "poster")]
     Poster,
@@ -140,6 +149,7 @@ pub enum ImageType {
     Headshot,
     #[serde(alias = "clearlogo")]
     Clearlogo,
+    #[default]
     #[serde(other)]
     Unknown,
 }
@@ -147,16 +157,29 @@ pub enum ImageType {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PeopleImages {
-    #[serde(rename = "CoverType", alias = "coverType")]
+    #[serde(
+        default,
+        rename = "CoverType",
+        alias = "coverType",
+        deserialize_with = "deserialize_null_default"
+    )]
     image_type: ImageType,
-    #[serde(alias = "url")]
+    #[serde(
+        default,
+        alias = "url",
+        deserialize_with = "deserialize_null_default"
+    )]
     url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct People {
-    #[serde(alias = "name")]
+    #[serde(
+        default,
+        alias = "name",
+        deserialize_with = "deserialize_null_default"
+    )]
     name: String,
     #[allow(dead_code)]
     #[serde(default, alias = "order")]
@@ -169,47 +192,50 @@ pub struct People {
     #[serde(default, alias = "department")]
     department: Option<String>,
     #[allow(dead_code)]
-    #[serde(alias = "tmdbId")]
+    #[serde(
+        default,
+        alias = "tmdbId",
+        deserialize_with = "deserialize_null_default"
+    )]
     tmdb_id: u64,
-    #[serde(default, alias = "images")]
+    #[serde(
+        default,
+        alias = "images",
+        deserialize_with = "deserialize_null_default"
+    )]
     images: Vec<PeopleImages>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MovieCredits {
-    #[serde(default, alias = "cast")]
+    #[serde(
+        default,
+        alias = "cast",
+        deserialize_with = "deserialize_null_default"
+    )]
     cast: Vec<People>,
-    #[serde(default, alias = "crew")]
+    #[serde(
+        default,
+        alias = "crew",
+        deserialize_with = "deserialize_null_default"
+    )]
     crew: Vec<People>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(transparent)]
-pub struct YoutubeId {
-    id: String,
-}
-
-impl YoutubeId {
-    pub fn as_str(&self) -> &str {
-        &self.id
-    }
-
-    pub fn url(&self) -> String {
-        format!("https://www.youtube.com/watch?v={}", self.id)
-    }
-}
-
-impl std::fmt::Display for YoutubeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "https://www.youtube.com/watch?v={}", self.id)
-    }
-}
-
-impl Serialize for YoutubeId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self) // uses Display, avoids an intermediate String
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct SearchMovie {
+    #[serde(rename = "TmdbId", alias = "tmdbId")]
+    id: u64,
+    #[serde(
+        default,
+        alias = "title",
+        deserialize_with = "deserialize_null_default"
+    )]
+    title: String,
+    #[serde(default, alias = "year")]
+    year: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -217,24 +243,41 @@ impl Serialize for YoutubeId {
 struct Movie {
     #[serde(rename = "TmdbId", alias = "tmdbId")]
     id: u64,
-    #[serde(default, alias = "title")]
+    #[serde(
+        default,
+        alias = "title",
+        deserialize_with = "deserialize_null_default"
+    )]
     title: String,
     #[serde(default, alias = "movieRatings")]
     movie_ratings: Option<MovieRatings>,
     #[serde(default, alias = "ratings")]
     ratings: Option<RatingsField>,
-    #[serde(default, alias = "genres")]
+    #[serde(
+        default,
+        alias = "genres",
+        deserialize_with = "deserialize_null_default"
+    )]
     genres: Vec<Genres>,
-    #[serde(default, alias = "certifications")]
+    #[serde(
+        default,
+        alias = "certifications",
+        deserialize_with = "deserialize_null_default"
+    )]
     certifications: Vec<MovieCertification>,
-    #[serde(default, alias = "translations")]
+    #[serde(
+        default,
+        alias = "translations",
+        deserialize_with = "deserialize_null_default"
+    )]
     translations: Vec<MovieTranslation>,
     #[serde(default, alias = "studio")]
     studio: Option<String>,
-    #[serde(alias = "images")]
+    #[serde(default, alias = "images")]
     images: Option<Vec<Image>>,
     #[serde(default, alias = "credits")]
     credits: Option<MovieCredits>,
+    #[allow(dead_code)]
     #[serde(alias = "year")]
     year: Option<i64>,
     #[serde(alias = "imdbId")]
@@ -273,7 +316,8 @@ pub struct MovieTranslation {
         default,
         alias = "language",
         alias = "LanguageCode",
-        alias = "languageCode"
+        alias = "languageCode",
+        deserialize_with = "deserialize_null_default"
     )]
     language: String,
     #[allow(dead_code)]
@@ -283,7 +327,11 @@ pub struct MovieTranslation {
     overview: Option<String>,
     #[serde(default, alias = "posterUrl")]
     poster_url: Option<String>,
-    #[serde(default, alias = "images")]
+    #[serde(
+        default,
+        alias = "images",
+        deserialize_with = "deserialize_null_default"
+    )]
     images: Vec<Image>,
 }
 
@@ -433,8 +481,8 @@ impl MovieMetadataProvider for RadarrMovie {
     }
 
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
-        let movies: Vec<Movie> =
-            serde_json::from_slice(body).map_err(|_| "Invalid metadata response".to_owned())?;
+        let movies: Vec<SearchMovie> = serde_json::from_slice(body)
+            .map_err(|err| format!("Invalid metadata response: {err}"))?;
         Ok(SearchPage {
             hits: movies
                 .into_iter()
@@ -449,8 +497,8 @@ impl MovieMetadataProvider for RadarrMovie {
     }
 
     fn parse_details(&self, body: &[u8]) -> Result<MovieDetails, String> {
-        let movie: Movie =
-            serde_json::from_slice(body).map_err(|_| "Invalid metadata response".to_owned())?;
+        let movie: Movie = serde_json::from_slice(body)
+            .map_err(|err| format!("Invalid metadata response: {err}"))?;
         let language = ENABLE_TRANSLATIONS
             .then(|| annatarr_plugin_sdk::setting("language").filter(|v| v != "provider"))
             .flatten();
@@ -507,8 +555,7 @@ impl MovieMetadataProvider for RadarrMovie {
         let certifications = movie
             .certifications
             .iter()
-            .filter(|c| !c.as_str().is_empty())
-            .map(|c| format!("{}:{}", c.country(), c.as_str()))
+            .filter_map(MovieCertification::to_code)
             .collect();
         let youtube_trailer = movie
             .youtube_trailer
@@ -850,5 +897,90 @@ mod tests {
             Some("Default English overview")
         );
         assert_eq!(get_text(&props, "poster_path"), Some("/en.jpg"));
+    }
+
+    #[test]
+    fn parses_search_and_details_with_null_fields() {
+        let search_payload = r#"[
+            {
+                "TmdbId": 389,
+                "Title": "12 Angry Men",
+                "Year": 1957,
+                "Genres": null,
+                "Certifications": null,
+                "Translations": [
+                    { "Language": "fr", "Title": "12 Hommes en colère", "Images": null }
+                ],
+                "Credits": { "Cast": null, "Crew": null }
+            },
+            {
+                "TmdbId": 12345,
+                "Title": null,
+                "Year": 2000
+            }
+        ]"#
+        .as_bytes();
+
+        let provider = RadarrMovie::new(false);
+        let page = provider.parse_search(search_payload).unwrap();
+        assert_eq!(page.hits.len(), 2);
+        assert_eq!(page.hits[0].id, 389);
+        assert_eq!(page.hits[0].title, "12 Angry Men");
+        assert_eq!(page.hits[0].year, Some(1957));
+        assert_eq!(page.hits[1].id, 12345);
+        assert_eq!(page.hits[1].title, "");
+
+        let details_payload = br#"{
+            "TmdbId": 389,
+            "Title": "12 Angry Men",
+            "Genres": null,
+            "Certifications": [
+                { "Country": "US", "Certification": null },
+                { "Country": null, "Certification": "PG" }
+            ],
+            "Translations": null,
+            "Images": null,
+            "Credits": {
+                "Cast": null,
+                "Crew": null
+            }
+        }"#;
+        let details = provider.parse_details(details_payload).unwrap();
+        assert_eq!(details.tmdb_id, 389);
+        assert!(details.genres.is_empty());
+        assert!(details.certifications.is_empty());
+        assert!(details.credits.is_empty());
+
+        let nested_nulls_payload = br#"{
+            "TmdbId": 389,
+            "Title": "12 Angry Men",
+            "Translations": [
+                { "Language": null, "Images": null }
+            ],
+            "Credits": {
+                "Cast": [
+                    {
+                        "Name": null,
+                        "TmdbId": null,
+                        "Images": null
+                    }
+                ],
+                "Crew": [
+                    {
+                        "Name": "Sidney Lumet",
+                        "Job": "Director",
+                        "TmdbId": 39996,
+                        "Images": [
+                            { "CoverType": null, "Url": null }
+                        ]
+                    }
+                ]
+            }
+        }"#;
+        let details = provider.parse_details(nested_nulls_payload).unwrap();
+        assert_eq!(details.tmdb_id, 389);
+        assert_eq!(details.credits.len(), 2);
+        assert_eq!(details.credits[1].name, "Sidney Lumet");
+        assert_eq!(details.credits[1].profile_path, None);
     }
 }
