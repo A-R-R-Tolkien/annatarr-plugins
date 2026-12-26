@@ -78,6 +78,15 @@ pub fn describe() -> MediaSchema {
                 widget: None,
             },
             FieldDef {
+                name: "imdb_id".into(),
+                label: "IMDb ID".into(),
+                kind: "text".into(),
+                required: false,
+                searchable: true,
+                group: Some("Identifiers".into()),
+                widget: None,
+            },
+            FieldDef {
                 name: "overview".into(),
                 label: "Overview".into(),
                 kind: "text".into(),
@@ -112,6 +121,15 @@ pub fn describe() -> MediaSchema {
                 searchable: true,
                 group: Some("Metadata".into()),
                 widget: None,
+            },
+            FieldDef {
+                name: "runtime".into(),
+                label: "Runtime (min)".into(),
+                kind: "int".into(),
+                required: false,
+                searchable: false,
+                group: Some("Metadata".into()),
+                widget: Some("text".into()),
             },
             FieldDef {
                 name: "entity_metadata".into(),

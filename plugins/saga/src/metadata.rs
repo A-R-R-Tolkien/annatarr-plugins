@@ -31,11 +31,13 @@ pub(crate) struct ShowDetails {
     pub tmdb_id: Option<u64>,
     pub tvdb_id: Option<u64>,
     pub tvmaze_id: Option<u64>,
+    pub imdb_id: Option<String>,
     pub status: Option<String>,
     pub overview: Option<String>,
     pub first_air_date: Option<String>,
     pub poster_path: Option<String>,
     pub network: Option<String>,
+    pub runtime: Option<i64>,
     pub genres: Vec<String>,
     pub episodes: Vec<EpisodeEntry>,
     pub pending_seasons: Vec<u32>,
@@ -52,6 +54,8 @@ enum Stage {
 struct PendingSeasons {
     id: u64,
     fields: Vec<(String, String)>,
+    #[serde(default)]
+    int_fields: Vec<(String, i64)>,
     remaining: Vec<u32>,
     batches: Vec<String>,
 }
@@ -179,6 +183,7 @@ pub(crate) trait ShowMetadataProvider {
                             }
                         }
                         for (key, value) in [
+                            ("imdb_id", details.imdb_id),
                             ("status", details.status),
                             ("overview", details.overview),
                             ("first_air_date", details.first_air_date),
@@ -191,6 +196,10 @@ pub(crate) trait ShowMetadataProvider {
                         }
                         if !details.genres.is_empty() {
                             fields.push(("genres".to_owned(), details.genres.join(", ")));
+                        }
+                        let mut int_fields = Vec::new();
+                        if let Some(runtime) = details.runtime.filter(|&r| r > 0) {
+                            int_fields.push(("runtime".to_owned(), runtime));
                         }
 
                         let batches = if details.episodes.is_empty() {
@@ -209,6 +218,7 @@ pub(crate) trait ShowMetadataProvider {
                         PendingSeasons {
                             id,
                             fields,
+                            int_fields,
                             remaining,
                             batches,
                         }
@@ -227,6 +237,9 @@ pub(crate) trait ShowMetadataProvider {
                     let mut props = PropertyBuilder::new();
                     for (key, value) in show.fields.drain(..) {
                         props = props.text(key, value);
+                    }
+                    for (key, value) in show.int_fields.drain(..) {
+                        props = props.int(key, value);
                     }
                     return Ok(Outcome::Done(
                         props.strings("entity_metadata", show.batches).build(),

@@ -103,9 +103,21 @@ struct TmdbCollectionDetails {
     parts: Vec<TmdbCollectionPart>,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Default, Deserialize)]
+struct AdultLabels {
+    #[serde(default, alias = "adult")]
+    is_adult: Option<bool>,
+    #[serde(default, alias = "softcore")]
+    is_softcore: Option<bool>,
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct TmdbDetailsResponse {
     id: u64,
+    #[serde(default, flatten)]
+    adult: AdultLabels,
     #[serde(default)]
     imdb_id: Option<String>,
     #[serde(default)]
@@ -218,8 +230,8 @@ impl MovieMetadataProvider for TmdbMovie {
     }
 
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
-        let parsed: TmdbSearchResponse =
-            serde_json::from_slice(body).map_err(|err| format!("invalid TMDB search JSON: {err}"))?;
+        let parsed: TmdbSearchResponse = serde_json::from_slice(body)
+            .map_err(|err| format!("invalid TMDB search JSON: {err}"))?;
         let has_more_pages = parsed.total_pages.unwrap_or(1) > 1;
         let hits = parsed
             .results
@@ -449,7 +461,10 @@ mod tests {
         let details = TmdbMovie::from_settings().parse_details(body).unwrap();
         assert_eq!(details.genres, vec!["Science Fiction", "Adventure"]);
         assert_eq!(details.studio.as_deref(), Some("Legendary Pictures"));
-        assert_eq!(details.homepage.as_deref(), Some("https://www.dunemovie.com/"));
+        assert_eq!(
+            details.homepage.as_deref(),
+            Some("https://www.dunemovie.com/")
+        );
         assert_eq!(details.certifications, vec!["US:PG-13", "FI:K-12", "DE:12"]);
         assert_eq!(
             details.youtube_trailer.as_deref(),

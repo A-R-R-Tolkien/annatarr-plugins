@@ -6,49 +6,21 @@ use crate::metadata::{
 };
 use crate::provider;
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
-
 fn date_prefix(raw: String) -> Option<String> {
     let trimmed = raw.trim();
-    trimmed.get(..10).map(str::to_owned).or_else(|| {
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    })
+    trimmed
+        .get(..10)
+        .map(str::to_owned)
+        .or_else(|| (!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Search {
-    #[serde(
-        default,
-        alias = "TvdbId",
-        deserialize_with = "deserialize_null_default"
-    )]
-    tvdb_id: u64,
-    #[serde(
-        default,
-        alias = "Title",
-        deserialize_with = "deserialize_null_default"
-    )]
-    title: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Episode {
-    #[serde(default, alias = "SeasonNumber")]
-    season_number: Option<u32>,
-    #[serde(default, alias = "EpisodeNumber")]
-    episode_number: Option<u32>,
+    #[serde(default, alias = "TvdbId")]
+    tvdb_id: Option<u64>,
     #[serde(default, alias = "Title")]
     title: Option<String>,
-    #[serde(default, alias = "AirDate")]
-    air_date: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +34,129 @@ struct Image {
     remote_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+enum ShowStatus {
+    #[serde(alias = "continuing", alias = "Continuing")]
+    Continuing,
+    #[serde(alias = "ended", alias = "Ended")]
+    Ended,
+    #[serde(alias = "upcoming", alias = "Upcoming")]
+    Upcoming,
+    #[serde(alias = "deleted", alias = "Deleted")]
+    Deleted,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ShowStatus {
+    fn as_str(&self) -> Option<&'static str> {
+        match self {
+            Self::Continuing => Some("Continuing"),
+            Self::Ended => Some("Ended"),
+            Self::Upcoming => Some("Upcoming"),
+            Self::Deleted => Some("Deleted"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(from = "String")]
+enum Genres {
+    Crime,
+    Drama,
+    Mystery,
+    Suspense,
+    Thriller,
+    Other(String),
+}
+
+impl From<String> for Genres {
+    fn from(raw: String) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("Crime") {
+            Self::Crime
+        } else if trimmed.eq_ignore_ascii_case("Drama") {
+            Self::Drama
+        } else if trimmed.eq_ignore_ascii_case("Mystery") {
+            Self::Mystery
+        } else if trimmed.eq_ignore_ascii_case("Suspense") {
+            Self::Suspense
+        } else if trimmed.eq_ignore_ascii_case("Thriller") {
+            Self::Thriller
+        } else {
+            Self::Other(trimmed.to_owned())
+        }
+    }
+}
+
+impl Genres {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Crime => "Crime",
+            Self::Drama => "Drama",
+            Self::Mystery => "Mystery",
+            Self::Suspense => "Suspense",
+            Self::Thriller => "Thriller",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(transparent)]
+struct Url(String);
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Actors {
+    #[serde(default, alias = "Name")]
+    name: Option<String>,
+    #[serde(default, alias = "Character")]
+    character: Option<String>,
+    #[serde(default, alias = "Image")]
+    image: Option<Url>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Season {
+    #[serde(default, rename = "seasonNumber", alias = "SeasonNumber")]
+    number: Option<usize>,
+    #[serde(default, alias = "Images")]
+    images: Option<Vec<Image>>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Episode {
+    #[serde(default, rename = "tvdbShowId", alias = "TvdbShowId")]
+    tvdb_id: Option<u64>,
+    #[serde(default, rename = "tvdbId", alias = "TvdbId", alias = "id", alias = "Id")]
+    id: Option<u64>,
+    #[serde(default, alias = "SeasonNumber")]
+    season_number: Option<u32>,
+    #[serde(default, alias = "EpisodeNumber")]
+    episode_number: Option<u32>,
+    #[serde(default, alias = "Title")]
+    title: Option<String>,
+    #[serde(default, alias = "AirDate")]
+    air_date: Option<String>,
+    #[serde(default, alias = "AirDateUtc")]
+    air_date_utc: Option<String>,
+    #[serde(default, alias = "Runtime")]
+    runtime: Option<u64>,
+    #[serde(default, alias = "Overview")]
+    overview: Option<String>,
+    #[serde(default, alias = "Image")]
+    image: Option<String>,
+}
+
+#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Skyhook {
@@ -69,32 +164,46 @@ struct Skyhook {
     tvdb_id: u64,
     #[serde(default, alias = "TmdbId")]
     tmdb_id: Option<u64>,
-    #[serde(default, alias = "Overview")]
-    overview: Option<String>,
+    #[serde(default, alias = "MalIds")]
+    mal_ids: Option<Vec<u64>>,
+    #[serde(default, alias = "AniDbIds", alias = "anidbIds")]
+    anidb_ids: Option<Vec<u64>>,
+    #[serde(default, alias = "AniListIds", alias = "anilistIds")]
+    anidb_list_ids: Option<Vec<u64>>,
+    #[serde(default, alias = "LastUpdated")]
+    last_updated: Option<String>,
     #[serde(default, alias = "Status")]
-    status: Option<String>,
-    #[serde(default, alias = "FirstAired")]
-    first_aired: Option<String>,
+    status: Option<ShowStatus>,
+    #[serde(default, alias = "Runtime")]
+    runtime: Option<i64>,
+    #[serde(default, alias = "TimeOfDay")]
+    time_of_day: Option<String>,
+    #[serde(default, alias = "OriginalNetwork")]
+    original_network: Option<String>,
     #[serde(default, alias = "Network")]
     network: Option<String>,
-    #[serde(
-        default,
-        alias = "Images",
-        deserialize_with = "deserialize_null_default"
-    )]
-    images: Vec<Image>,
-    #[serde(
-        default,
-        alias = "Genres",
-        deserialize_with = "deserialize_null_default"
-    )]
-    genres: Vec<String>,
-    #[serde(
-        default,
-        alias = "Episodes",
-        deserialize_with = "deserialize_null_default"
-    )]
-    episodes: Vec<Episode>,
+    #[serde(default, alias = "ImdbId")]
+    imdb_id: Option<String>,
+    #[serde(default, alias = "Overview")]
+    overview: Option<String>,
+    #[serde(default, alias = "Slug")]
+    slug: Option<String>,
+    #[serde(default, alias = "OriginalCountry")]
+    original_country: Option<String>,
+    #[serde(default, alias = "Actors")]
+    actors: Option<Vec<Actors>>,
+    #[serde(default, alias = "OriginalLanguage")]
+    original_language: Option<String>,
+    #[serde(default, alias = "FirstAired")]
+    first_aired: Option<String>,
+    #[serde(default, alias = "Images")]
+    images: Option<Vec<Image>>,
+    #[serde(default, alias = "Seasons")]
+    seasons: Option<Vec<Season>>,
+    #[serde(default, alias = "Genres")]
+    genres: Option<Vec<Genres>>,
+    #[serde(default, alias = "Episodes")]
+    episodes: Option<Vec<Episode>>,
 }
 
 pub struct SkyhookShow {
@@ -158,10 +267,13 @@ impl ShowMetadataProvider for SkyhookShow {
             .map_err(|err| format!("Invalid metadata response: {err}"))?;
         let hits = shows
             .into_iter()
-            .filter(|s| s.tvdb_id > 0 && !s.title.trim().is_empty())
-            .map(|s| SearchHit {
-                id: s.tvdb_id,
-                names: vec![s.title],
+            .filter_map(|s| {
+                let id = s.tvdb_id.filter(|&id| id > 0)?;
+                let title = s.title.filter(|t| !t.trim().is_empty())?;
+                Some(SearchHit {
+                    id,
+                    names: vec![title],
+                })
             })
             .collect();
         Ok(SearchPage {
@@ -176,18 +288,20 @@ impl ShowMetadataProvider for SkyhookShow {
         let episodes = show
             .episodes
             .into_iter()
+            .flatten()
             .filter_map(|e| {
                 Some(EpisodeEntry {
                     season: e.season_number?,
                     episode: e.episode_number?,
                     name: e.title.filter(|s| !s.is_empty()),
-                    air_date: e.air_date.and_then(date_prefix),
+                    air_date: e.air_date.or(e.air_date_utc).and_then(date_prefix),
                 })
             })
             .collect();
         let poster_path = show
             .images
             .iter()
+            .flatten()
             .find(|i| {
                 i.cover_type
                     .as_deref()
@@ -204,17 +318,32 @@ impl ShowMetadataProvider for SkyhookShow {
         let genres = show
             .genres
             .into_iter()
-            .filter(|g| !g.trim().is_empty())
+            .flatten()
+            .filter_map(|g| {
+                let s = g.as_str();
+                (!s.is_empty()).then(|| s.to_owned())
+            })
             .collect();
+        let network = show
+            .network
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| show.original_network.filter(|s| !s.trim().is_empty()));
+        let status = show
+            .status
+            .as_ref()
+            .and_then(ShowStatus::as_str)
+            .map(str::to_owned);
         Ok(ShowDetails {
             id: show.tvdb_id,
             tvdb_id: Some(show.tvdb_id),
             tmdb_id: show.tmdb_id.filter(|v| *v > 0),
+            imdb_id: show.imdb_id.filter(|s| !s.trim().is_empty()),
             overview: show.overview,
-            status: show.status,
+            status,
             first_air_date: show.first_aired.and_then(date_prefix),
             poster_path,
-            network: show.network,
+            network,
+            runtime: show.runtime.filter(|&r| r > 0),
             genres,
             episodes,
             ..ShowDetails::default()
@@ -243,10 +372,28 @@ mod tests {
         let details_nulls = br#"{
             "tvdbId": 81189,
             "tmdbId": 1396,
+            "imdbId": "tt0903747",
+            "malIds": null,
+            "anidbIds": null,
+            "aniListIds": [101, 102],
+            "lastUpdated": "2026-12-25T00:00:00Z",
             "overview": "A chemistry teacher...",
-            "status": "Ended",
+            "status": "ended",
+            "runtime": 45,
+            "timeOfDay": "21:00",
+            "originalNetwork": "AMC",
+            "network": null,
+            "slug": "breaking-bad",
+            "originalCountry": "usa",
+            "originalLanguage": "eng",
+            "actors": [
+                {"name": "Bryan Cranston", "character": "Walter White", "image": "https://artworks.thetvdb.com/person/1.jpg"},
+                {"name": "Aaron Paul", "character": null, "image": null}
+            ],
+            "seasons": [
+                {"seasonNumber": 1, "images": null}
+            ],
             "firstAired": "2008-01-20T00:00:00Z",
-            "network": "AMC",
             "images": null,
             "genres": null,
             "episodes": null
@@ -254,6 +401,9 @@ mod tests {
         let details = provider.parse_details(details_nulls).unwrap();
         assert_eq!(details.tvdb_id, Some(81189));
         assert_eq!(details.tmdb_id, Some(1396));
+        assert_eq!(details.imdb_id.as_deref(), Some("tt0903747"));
+        assert_eq!(details.status.as_deref(), Some("Ended"));
+        assert_eq!(details.runtime, Some(45));
         assert_eq!(details.first_air_date.as_deref(), Some("2008-01-20"));
         assert_eq!(details.network.as_deref(), Some("AMC"));
         assert_eq!(details.poster_path, None);
@@ -268,10 +418,33 @@ mod tests {
                 {"CoverType": "Banner", "Url": "https://artworks.thetvdb.com/banners/graphical/81189-g.jpg"},
                 {"CoverType": "Poster", "RemoteUrl": "https://artworks.thetvdb.com/banners/posters/81189-1.jpg"}
             ],
-            "Genres": ["Drama", "Crime", ""],
+            "Genres": ["Drama", "Crime", "Comedy", ""],
             "Episodes": [
                 {"SeasonNumber": null, "EpisodeNumber": 1, "Title": "Bad"},
-                {"SeasonNumber": 1, "EpisodeNumber": 1, "Title": "Pilot", "AirDate": "2008-01-20T00:00:00Z"}
+                {
+                    "tvdbShowId": 81189,
+                    "tvdbId": 349232,
+                    "SeasonNumber": 1,
+                    "EpisodeNumber": 1,
+                    "Title": "Pilot",
+                    "AirDate": "2008-01-20T00:00:00Z",
+                    "airDateUtc": "2008-01-21T02:00:00Z",
+                    "runtime": 58,
+                    "overview": "Walter White starts cooking.",
+                    "image": "https://artworks.thetvdb.com/ep/1.jpg"
+                },
+                {
+                    "tvdbShowId": null,
+                    "tvdbId": null,
+                    "seasonNumber": 0,
+                    "episodeNumber": 1,
+                    "title": null,
+                    "airDate": null,
+                    "airDateUtc": "2009-02-17T00:00:00Z",
+                    "runtime": null,
+                    "overview": null,
+                    "image": null
+                }
             ]
         }"#;
         let details = provider.parse_details(details_missing_episodes).unwrap();
@@ -279,11 +452,15 @@ mod tests {
             details.poster_path.as_deref(),
             Some("https://artworks.thetvdb.com/banners/posters/81189-1.jpg")
         );
-        assert_eq!(details.genres, vec!["Drama", "Crime"]);
-        assert_eq!(details.episodes.len(), 1);
+        assert_eq!(details.genres, vec!["Drama", "Crime", "Comedy"]);
+        assert_eq!(details.episodes.len(), 2);
         assert_eq!(details.episodes[0].season, 1);
         assert_eq!(details.episodes[0].episode, 1);
         assert_eq!(details.episodes[0].name.as_deref(), Some("Pilot"));
         assert_eq!(details.episodes[0].air_date.as_deref(), Some("2008-01-20"));
+        assert_eq!(details.episodes[1].season, 0);
+        assert_eq!(details.episodes[1].episode, 1);
+        assert_eq!(details.episodes[1].name, None);
+        assert_eq!(details.episodes[1].air_date.as_deref(), Some("2009-02-17"));
     }
 }

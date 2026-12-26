@@ -13,14 +13,6 @@ use crate::provider;
 /// when the `language` plugin setting is configured.
 const ENABLE_TRANSLATIONS: bool = false;
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    T: Default + Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Rating {
@@ -60,12 +52,12 @@ impl MovieRatings {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RatingsField {
     List(Vec<Rating>),
     Map(MovieRatings),
-    #[allow(dead_code)]
     Other(serde_json::Value),
 }
 
@@ -160,88 +152,48 @@ pub enum ImageType {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PeopleImages {
-    #[serde(
-        default,
-        rename = "CoverType",
-        alias = "coverType",
-        deserialize_with = "deserialize_null_default"
-    )]
-    image_type: ImageType,
-    #[serde(
-        default,
-        alias = "url",
-        deserialize_with = "deserialize_null_default"
-    )]
-    url: String,
+    #[serde(default, rename = "CoverType", alias = "coverType")]
+    image_type: Option<ImageType>,
+    #[serde(default, alias = "url")]
+    url: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct People {
-    #[serde(
-        default,
-        alias = "name",
-        deserialize_with = "deserialize_null_default"
-    )]
-    name: String,
-    #[allow(dead_code)]
+    #[serde(default, alias = "name")]
+    name: Option<String>,
     #[serde(default, alias = "order")]
     order: Option<usize>,
     #[serde(default, alias = "job")]
     job: Option<String>,
     #[serde(default, alias = "character")]
     character: Option<String>,
-    #[allow(dead_code)]
     #[serde(default, alias = "department")]
     department: Option<String>,
-    #[allow(dead_code)]
-    #[serde(
-        default,
-        alias = "tmdbId",
-        deserialize_with = "deserialize_null_default"
-    )]
-    tmdb_id: u64,
-    #[serde(
-        default,
-        alias = "images",
-        deserialize_with = "deserialize_null_default"
-    )]
-    images: Vec<PeopleImages>,
+    #[serde(default, alias = "tmdbId")]
+    tmdb_id: Option<u64>,
+    #[serde(default, alias = "images")]
+    images: Option<Vec<PeopleImages>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MovieCredits {
-    #[serde(
-        default,
-        alias = "cast",
-        deserialize_with = "deserialize_null_default"
-    )]
-    cast: Vec<People>,
-    #[serde(
-        default,
-        alias = "crew",
-        deserialize_with = "deserialize_null_default"
-    )]
-    crew: Vec<People>,
+    #[serde(default, alias = "cast")]
+    cast: Option<Vec<People>>,
+    #[serde(default, alias = "crew")]
+    crew: Option<Vec<People>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct SearchMovie {
-    #[serde(
-        default,
-        rename = "TmdbId",
-        alias = "tmdbId",
-        deserialize_with = "deserialize_null_default"
-    )]
-    id: u64,
-    #[serde(
-        default,
-        alias = "title",
-        deserialize_with = "deserialize_null_default"
-    )]
-    title: String,
+    #[serde(default, rename = "TmdbId", alias = "tmdbId")]
+    id: Option<u64>,
+    #[serde(default, alias = "title")]
+    title: Option<String>,
     #[serde(default, alias = "year")]
     year: Option<i64>,
 }
@@ -249,47 +201,23 @@ struct SearchMovie {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RadarrCollection {
-    #[serde(
-        default,
-        rename = "TmdbId",
-        alias = "tmdbId",
-        deserialize_with = "deserialize_null_default"
-    )]
-    tmdb_id: u64,
-    #[serde(
-        default,
-        alias = "title",
-        alias = "Name",
-        alias = "name",
-        deserialize_with = "deserialize_null_default"
-    )]
-    title: String,
+    #[serde(default, rename = "TmdbId", alias = "tmdbId")]
+    tmdb_id: Option<u64>,
+    #[serde(default, alias = "title", alias = "Name", alias = "name")]
+    title: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RadarrCollectionMovie {
-    #[serde(
-        default,
-        rename = "TmdbId",
-        alias = "tmdbId",
-        deserialize_with = "deserialize_null_default"
-    )]
-    tmdb_id: u64,
-    #[serde(
-        default,
-        alias = "title",
-        deserialize_with = "deserialize_null_default"
-    )]
-    title: String,
+    #[serde(default, rename = "TmdbId", alias = "tmdbId")]
+    tmdb_id: Option<u64>,
+    #[serde(default, alias = "title")]
+    title: Option<String>,
     #[serde(default, alias = "year")]
     year: Option<i64>,
-    #[serde(
-        default,
-        alias = "images",
-        deserialize_with = "deserialize_null_default"
-    )]
-    images: Vec<Image>,
+    #[serde(default, alias = "images")]
+    images: Option<Vec<Image>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,60 +225,36 @@ struct RadarrCollectionMovie {
 struct RadarrCollectionDetails {
     #[serde(default, alias = "overview")]
     overview: Option<String>,
-    #[serde(
-        default,
-        alias = "images",
-        deserialize_with = "deserialize_null_default"
-    )]
-    images: Vec<Image>,
-    #[serde(
-        default,
-        alias = "movies",
-        deserialize_with = "deserialize_null_default"
-    )]
-    movies: Vec<RadarrCollectionMovie>,
+    #[serde(default, alias = "images")]
+    images: Option<Vec<Image>>,
+    #[serde(default, alias = "movies")]
+    movies: Option<Vec<RadarrCollectionMovie>>,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Movie {
     #[serde(rename = "TmdbId", alias = "tmdbId")]
     id: u64,
-    #[serde(
-        default,
-        alias = "title",
-        deserialize_with = "deserialize_null_default"
-    )]
-    title: String,
+    #[serde(default, alias = "title")]
+    title: Option<String>,
     #[serde(default, alias = "movieRatings")]
     movie_ratings: Option<MovieRatings>,
     #[serde(default, alias = "ratings")]
     ratings: Option<RatingsField>,
-    #[serde(
-        default,
-        alias = "genres",
-        deserialize_with = "deserialize_null_default"
-    )]
-    genres: Vec<Genres>,
-    #[serde(
-        default,
-        alias = "certifications",
-        deserialize_with = "deserialize_null_default"
-    )]
-    certifications: Vec<MovieCertification>,
-    #[serde(
-        default,
-        alias = "translations",
-        deserialize_with = "deserialize_null_default"
-    )]
-    translations: Vec<MovieTranslation>,
+    #[serde(default, alias = "genres")]
+    genres: Option<Vec<Genres>>,
+    #[serde(default, alias = "certifications")]
+    certifications: Option<Vec<MovieCertification>>,
+    #[serde(default, alias = "translations")]
+    translations: Option<Vec<MovieTranslation>>,
     #[serde(default, alias = "studio")]
     studio: Option<String>,
     #[serde(default, alias = "images")]
     images: Option<Vec<Image>>,
     #[serde(default, alias = "credits")]
     credits: Option<MovieCredits>,
-    #[allow(dead_code)]
     #[serde(alias = "year")]
     year: Option<i64>,
     #[serde(alias = "imdbId")]
@@ -391,6 +295,7 @@ fn primary_lang(normalized: &str) -> &str {
     normalized.split('-').next().unwrap_or(normalized)
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct MovieTranslation {
@@ -398,23 +303,17 @@ pub struct MovieTranslation {
         default,
         alias = "language",
         alias = "LanguageCode",
-        alias = "languageCode",
-        deserialize_with = "deserialize_null_default"
+        alias = "languageCode"
     )]
-    language: String,
-    #[allow(dead_code)]
+    language: Option<String>,
     #[serde(default, alias = "title")]
     title: Option<String>,
     #[serde(default, alias = "overview")]
     overview: Option<String>,
     #[serde(default, alias = "posterUrl")]
     poster_url: Option<String>,
-    #[serde(
-        default,
-        alias = "images",
-        deserialize_with = "deserialize_null_default"
-    )]
-    images: Vec<Image>,
+    #[serde(default, alias = "images")]
+    images: Option<Vec<Image>>,
 }
 
 impl MovieTranslation {
@@ -422,7 +321,12 @@ impl MovieTranslation {
         self.poster_url
             .as_deref()
             .and_then(tmdb_image_path)
-            .or_else(|| self.images.iter().find_map(|i| i.image_path("poster")))
+            .or_else(|| {
+                self.images
+                    .iter()
+                    .flatten()
+                    .find_map(|i| i.image_path("poster"))
+            })
     }
 }
 
@@ -444,12 +348,13 @@ impl Movie {
             return None;
         }
         let target_primary = primary_lang(&target);
-        self.translations
+        let translations = self.translations.as_deref().unwrap_or(&[]);
+        translations
             .iter()
-            .find(|t| normalize_lang(&t.language) == target)
+            .find(|t| normalize_lang(t.language.as_deref().unwrap_or_default()) == target)
             .or_else(|| {
-                self.translations.iter().find(|t| {
-                    let cand = normalize_lang(&t.language);
+                translations.iter().find(|t| {
+                    let cand = normalize_lang(t.language.as_deref().unwrap_or_default());
                     !cand.is_empty() && primary_lang(&cand) == target_primary
                 })
             })
@@ -461,7 +366,7 @@ impl Movie {
             .and_then(|lang| self.translation(lang))
             .and_then(|t| t.title.as_deref())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&self.title)
+            .unwrap_or_else(|| self.title.as_deref().unwrap_or_default())
     }
 
     pub fn localized_overview(&self, language: Option<&str>) -> Option<&str> {
@@ -568,24 +473,28 @@ impl MovieMetadataProvider for RadarrMovie {
         let poster_path = col
             .images
             .iter()
+            .flatten()
             .find_map(|i| i.image_path("poster"))
             .map(str::to_owned);
         let parts = col
             .movies
             .into_iter()
-            .filter(|m| m.tmdb_id > 0 && !m.title.trim().is_empty())
-            .map(|m| {
+            .flatten()
+            .filter_map(|m| {
+                let id = m.tmdb_id.filter(|&id| id > 0)?;
+                let title = m.title.filter(|t| !t.trim().is_empty())?;
                 let poster_path = m
                     .images
                     .iter()
+                    .flatten()
                     .find_map(|i| i.image_path("poster"))
                     .map(str::to_owned);
-                CollectionPart {
-                    id: m.tmdb_id,
-                    title: m.title,
+                Some(CollectionPart {
+                    id,
+                    title,
                     year: m.year,
                     poster_path,
-                }
+                })
             })
             .collect();
         Ok(CollectionDetails {
@@ -601,11 +510,13 @@ impl MovieMetadataProvider for RadarrMovie {
         Ok(SearchPage {
             hits: movies
                 .into_iter()
-                .filter(|m| m.id > 0)
-                .map(|m| SearchHit {
-                    id: m.id,
-                    title: m.title,
-                    year: m.year,
+                .filter_map(|m| {
+                    let id = m.id.filter(|&id| id > 0)?;
+                    Some(SearchHit {
+                        id,
+                        title: m.title.unwrap_or_default(),
+                        year: m.year,
+                    })
                 })
                 .collect(),
             has_more_pages: false,
@@ -638,25 +549,30 @@ impl MovieMetadataProvider for RadarrMovie {
             for (section, rows, role) in [
                 (
                     "cast",
-                    raw_credits.cast.as_slice(),
+                    raw_credits.cast.as_deref().unwrap_or(&[]),
                     (|p: &People| p.character.as_deref()) as fn(&People) -> Option<&str>,
                 ),
                 (
                     "crew",
-                    raw_credits.crew.as_slice(),
+                    raw_credits.crew.as_deref().unwrap_or(&[]),
                     (|p: &People| p.job.as_deref()) as fn(&People) -> Option<&str>,
                 ),
             ] {
-                for person in rows.iter().filter(|p| !p.name.trim().is_empty()).take(30) {
+                for person in rows
+                    .iter()
+                    .filter(|p| p.name.as_deref().is_some_and(|n| !n.trim().is_empty()))
+                    .take(30)
+                {
                     let profile_path = person
                         .images
                         .iter()
-                        .find(|i| i.image_type == ImageType::Headshot)
-                        .and_then(|i| tmdb_image_path(&i.url))
+                        .flatten()
+                        .find(|i| i.image_type == Some(ImageType::Headshot))
+                        .and_then(|i| i.url.as_deref().and_then(tmdb_image_path))
                         .map(str::to_owned);
                     credits.push(CreditEntry {
                         section: section.to_owned(),
-                        name: person.name.clone(),
+                        name: person.name.clone().unwrap_or_default(),
                         role: role(person).map(str::to_owned),
                         profile_path,
                     });
@@ -667,11 +583,13 @@ impl MovieMetadataProvider for RadarrMovie {
         let genres = movie
             .genres
             .iter()
+            .flatten()
             .filter_map(|g| g.as_str().map(str::to_owned))
             .collect();
         let certifications = movie
             .certifications
             .iter()
+            .flatten()
             .filter_map(MovieCertification::to_code)
             .collect();
         let youtube_trailer = movie
@@ -690,12 +608,13 @@ impl MovieMetadataProvider for RadarrMovie {
         let collection_id = movie
             .collection
             .as_ref()
-            .map(|c| c.tmdb_id)
+            .and_then(|c| c.tmdb_id)
             .filter(|&id| id > 0);
         let collection_name = movie
             .collection
             .as_ref()
-            .map(|c| c.title.trim().to_owned())
+            .and_then(|c| c.title.as_deref())
+            .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
         Ok(MovieDetails {
@@ -803,13 +722,16 @@ mod tests {
 
         let movie: Movie = serde_json::from_str(payload).unwrap();
         assert_eq!(
-            movie.genres,
-            vec![
-                Genres::Action,
-                Genres::ScienceFiction,
-                Genres::Tvmovie,
-                Genres::Unknown,
-            ]
+            movie.genres.as_deref(),
+            Some(
+                [
+                    Genres::Action,
+                    Genres::ScienceFiction,
+                    Genres::Tvmovie,
+                    Genres::Unknown,
+                ]
+                .as_slice()
+            )
         );
         assert_eq!(
             movie
@@ -821,21 +743,29 @@ mod tests {
         );
         assert_eq!(movie.studio.as_deref(), Some("Warner Bros. Pictures"));
         assert_eq!(
-            movie.certifications,
-            vec![
-                MovieCertification::US(crate::certifications::UsCertification::R),
-                MovieCertification::GB(crate::certifications::GbCertification::Age15),
-            ]
+            movie.certifications.as_deref(),
+            Some(
+                [
+                    MovieCertification::US(crate::certifications::UsCertification::R),
+                    MovieCertification::GB(crate::certifications::GbCertification::Age15),
+                ]
+                .as_slice()
+            )
         );
 
         let credits = movie.credits.as_ref().unwrap();
-        assert_eq!(credits.cast.len(), 1);
-        assert_eq!(credits.cast[0].order, Some(0));
-        assert_eq!(credits.cast[0].tmdb_id, 6384);
-        assert_eq!(credits.cast[0].images[0].image_type, ImageType::Headshot);
-        assert_eq!(credits.crew.len(), 1);
-        assert_eq!(credits.crew[0].order, None);
-        assert_eq!(credits.crew[0].job.as_deref(), Some("Director"));
+        let cast = credits.cast.as_deref().unwrap();
+        let crew = credits.crew.as_deref().unwrap();
+        assert_eq!(cast.len(), 1);
+        assert_eq!(cast[0].order, Some(0));
+        assert_eq!(cast[0].tmdb_id, Some(6384));
+        assert_eq!(
+            cast[0].images.as_deref().unwrap()[0].image_type,
+            Some(ImageType::Headshot)
+        );
+        assert_eq!(crew.len(), 1);
+        assert_eq!(crew[0].order, None);
+        assert_eq!(crew[0].job.as_deref(), Some("Director"));
 
         let item = MediaItem {
             id: 1,
