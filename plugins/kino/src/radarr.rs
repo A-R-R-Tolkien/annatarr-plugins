@@ -4,8 +4,8 @@ use serde::Deserialize;
 use super::*;
 use crate::certifications::MovieCertification;
 use crate::metadata::{
-    CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit, SearchPage, YoutubeId,
-    url_encode_query,
+    CollectionDetails, CollectionPart, CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit,
+    SearchPage, YoutubeId, url_encode_query,
 };
 use crate::provider;
 
@@ -246,6 +246,71 @@ struct SearchMovie {
     year: Option<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RadarrCollection {
+    #[serde(
+        default,
+        rename = "TmdbId",
+        alias = "tmdbId",
+        deserialize_with = "deserialize_null_default"
+    )]
+    tmdb_id: u64,
+    #[serde(
+        default,
+        alias = "title",
+        alias = "Name",
+        alias = "name",
+        deserialize_with = "deserialize_null_default"
+    )]
+    title: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RadarrCollectionMovie {
+    #[serde(
+        default,
+        rename = "TmdbId",
+        alias = "tmdbId",
+        deserialize_with = "deserialize_null_default"
+    )]
+    tmdb_id: u64,
+    #[serde(
+        default,
+        alias = "title",
+        deserialize_with = "deserialize_null_default"
+    )]
+    title: String,
+    #[serde(default, alias = "year")]
+    year: Option<i64>,
+    #[serde(
+        default,
+        alias = "images",
+        deserialize_with = "deserialize_null_default"
+    )]
+    images: Vec<Image>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RadarrCollectionDetails {
+    #[serde(default, alias = "overview")]
+    overview: Option<String>,
+    #[serde(
+        default,
+        alias = "images",
+        deserialize_with = "deserialize_null_default"
+    )]
+    images: Vec<Image>,
+    #[serde(
+        default,
+        alias = "movies",
+        deserialize_with = "deserialize_null_default"
+    )]
+    movies: Vec<RadarrCollectionMovie>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Movie {
@@ -314,6 +379,8 @@ struct Movie {
     in_cinema: Option<String>,
     #[serde(alias = "premier")]
     premier: Option<String>,
+    #[serde(default, alias = "collection")]
+    collection: Option<RadarrCollection>,
 }
 
 fn normalize_lang(tag: &str) -> String {
@@ -491,6 +558,43 @@ impl MovieMetadataProvider for RadarrMovie {
         format!("{}/v1/movie/{id}", self.base())
     }
 
+    fn collection_url(&self, collection_id: u64) -> Option<String> {
+        Some(format!("{}/v1/movie/collection/{collection_id}", self.base()))
+    }
+
+    fn parse_collection(&self, body: &[u8]) -> Result<CollectionDetails, String> {
+        let col: RadarrCollectionDetails = serde_json::from_slice(body)
+            .map_err(|err| format!("Invalid Radarr collection response: {err}"))?;
+        let poster_path = col
+            .images
+            .iter()
+            .find_map(|i| i.image_path("poster"))
+            .map(str::to_owned);
+        let parts = col
+            .movies
+            .into_iter()
+            .filter(|m| m.tmdb_id > 0 && !m.title.trim().is_empty())
+            .map(|m| {
+                let poster_path = m
+                    .images
+                    .iter()
+                    .find_map(|i| i.image_path("poster"))
+                    .map(str::to_owned);
+                CollectionPart {
+                    id: m.tmdb_id,
+                    title: m.title,
+                    year: m.year,
+                    poster_path,
+                }
+            })
+            .collect();
+        Ok(CollectionDetails {
+            overview: col.overview.filter(|s| !s.trim().is_empty()),
+            poster_path,
+            parts,
+        })
+    }
+
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
         let movies: Vec<SearchMovie> = serde_json::from_slice(body)
             .map_err(|err| format!("Invalid Radarr search response: {err}"))?;
@@ -551,7 +655,7 @@ impl MovieMetadataProvider for RadarrMovie {
                         .and_then(|i| tmdb_image_path(&i.url))
                         .map(str::to_owned);
                     credits.push(CreditEntry {
-                        section,
+                        section: section.to_owned(),
                         name: person.name.clone(),
                         role: role(person).map(str::to_owned),
                         profile_path,
@@ -583,6 +687,17 @@ impl MovieMetadataProvider for RadarrMovie {
             .or(movie.premier)
             .and_then(|s| s.get(..10).map(str::to_owned));
 
+        let collection_id = movie
+            .collection
+            .as_ref()
+            .map(|c| c.tmdb_id)
+            .filter(|&id| id > 0);
+        let collection_name = movie
+            .collection
+            .as_ref()
+            .map(|c| c.title.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
         Ok(MovieDetails {
             tmdb_id: movie.id,
             imdb_id: movie.imdb_id,
@@ -601,6 +716,8 @@ impl MovieMetadataProvider for RadarrMovie {
             runtime: movie.runtime,
             overview,
             release_date,
+            collection_id,
+            collection_name,
             ..MovieDetails::default()
         })
     }
@@ -1005,5 +1122,120 @@ mod tests {
         assert_eq!(details.credits.len(), 1);
         assert_eq!(details.credits[0].name, "Sidney Lumet");
         assert_eq!(details.credits[0].profile_path, None);
+    }
+
+    #[test]
+    fn fetches_radarr_collection_and_falls_back_on_error() {
+        let item = MediaItem {
+            id: 1,
+            title: "The Matrix (1999)".into(),
+            monitored: true,
+            properties: PropertyBuilder::new()
+                .text("tmdb_id", "603")
+                .int("year", 1999)
+                .build(),
+        };
+        let details_body = r#"{
+            "TmdbId": 603,
+            "Title": "The Matrix",
+            "Collection": { "TmdbId": 2344, "Title": "The Matrix Collection" }
+        }"#;
+        let collection_body = r#"{
+            "TmdbId": 2344,
+            "Title": "The Matrix Collection",
+            "Overview": "A sci-fi trilogy about simulated reality.",
+            "Images": [
+                { "CoverType": "Poster", "Url": "https://image.tmdb.org/t/p/original/col-poster.jpg" }
+            ],
+            "Movies": [
+                {
+                    "TmdbId": 603,
+                    "Title": "The Matrix",
+                    "Year": 1999,
+                    "Images": [
+                        { "CoverType": "Poster", "Url": "https://image.tmdb.org/t/p/original/m1.jpg" }
+                    ]
+                },
+                {
+                    "TmdbId": 604,
+                    "Title": "The Matrix Reloaded",
+                    "Year": 2003,
+                    "Images": null
+                }
+            ]
+        }"#;
+
+        configure(vec![("metadata_provider".into(), "radarr".into())]);
+        let (props, requests) = EnrichReplayHarness::run::<MoviePlugin, _>(&item, 4, |r| {
+            let body = match r.url.as_str() {
+                "https://api.radarr.video/v1/movie/603" => details_body,
+                "https://api.radarr.video/v1/movie/collection/2344" => collection_body,
+                other => panic!("unexpected request: {other}"),
+            };
+            HttpResponse {
+                id: r.id,
+                status: 200,
+                body: body.into(),
+                error: None,
+            }
+        })
+        .unwrap();
+        configure(vec![]);
+
+        assert_eq!(requests.len(), 2);
+        assert_eq!(get_text(&props, "collection_id"), Some("2344"));
+        assert_eq!(
+            get_text(&props, "collection_name"),
+            Some("The Matrix Collection")
+        );
+        assert_eq!(
+            get_text(&props, "collection_overview"),
+            Some("A sci-fi trilogy about simulated reality.")
+        );
+        assert_eq!(
+            get_text(&props, "collection_poster_path"),
+            Some("/col-poster.jpg")
+        );
+        let parts = annatarr_plugin_sdk::get_strings(&props, "collection_parts").unwrap();
+        assert_eq!(parts.len(), 2);
+        let p0: serde_json::Value = serde_json::from_str(&parts[0]).unwrap();
+        assert_eq!(p0["id"], 603);
+        assert_eq!(p0["title"], "The Matrix");
+        assert_eq!(p0["year"], 1999);
+        assert_eq!(p0["poster_path"], "/m1.jpg");
+        let p1: serde_json::Value = serde_json::from_str(&parts[1]).unwrap();
+        assert_eq!(p1["id"], 604);
+        assert_eq!(p1["poster_path"], serde_json::Value::Null);
+
+        // Graceful fallback when collection endpoint fails
+        configure(vec![("metadata_provider".into(), "radarr".into())]);
+        let (fallback_props, _) = EnrichReplayHarness::run::<MoviePlugin, _>(&item, 4, |r| {
+            if r.url == "https://api.radarr.video/v1/movie/603" {
+                HttpResponse {
+                    id: r.id,
+                    status: 200,
+                    body: details_body.into(),
+                    error: None,
+                }
+            } else {
+                HttpResponse {
+                    id: r.id,
+                    status: 500,
+                    body: Vec::new(),
+                    error: None,
+                }
+            }
+        })
+        .unwrap();
+        configure(vec![]);
+
+        assert_eq!(get_text(&fallback_props, "tmdb_id"), Some("603"));
+        assert_eq!(get_text(&fallback_props, "collection_id"), Some("2344"));
+        assert_eq!(
+            get_text(&fallback_props, "collection_name"),
+            Some("The Matrix Collection")
+        );
+        assert_eq!(get_text(&fallback_props, "collection_overview"), None);
+        assert!(annatarr_plugin_sdk::get_strings(&fallback_props, "collection_parts").is_none());
     }
 }

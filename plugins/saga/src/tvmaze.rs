@@ -40,11 +40,22 @@ struct Embedded {
 }
 
 #[derive(Deserialize)]
+struct MazeImage {
+    #[serde(default)]
+    medium: Option<String>,
+    #[serde(default)]
+    original: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Maze {
     id: u64,
     summary: Option<String>,
     status: Option<String>,
     premiered: Option<String>,
+    #[serde(default)]
+    image: Option<MazeImage>,
+    #[serde(default)]
     genres: Vec<String>,
     network: Option<Network>,
     #[serde(rename = "webChannel")]
@@ -136,6 +147,11 @@ impl ShowMetadataProvider for TvMazeShow {
                 })
             })
             .collect();
+        let poster_path = show
+            .image
+            .and_then(|img| img.medium.or(img.original))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Ok(ShowDetails {
             id: show.id,
             tvmaze_id: Some(show.id),
@@ -143,10 +159,34 @@ impl ShowMetadataProvider for TvMazeShow {
             overview: summary,
             status: show.status,
             first_air_date: show.premiered,
+            poster_path,
             network: show.network.or(show.web_channel).map(|n| n.name),
             genres: show.genres,
             episodes,
             ..ShowDetails::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_tvmaze_poster_url() {
+        let body = br#"{
+            "id": 5,
+            "image": {
+                "medium": "https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg",
+                "original": "https://static.tvmaze.com/uploads/images/original_untouched/1/2.jpg"
+            },
+            "genres": ["Drama"],
+            "_embedded": { "episodes": [] }
+        }"#;
+        let details = TvMazeShow.parse_details(body).unwrap();
+        assert_eq!(
+            details.poster_path.as_deref(),
+            Some("https://static.tvmaze.com/uploads/images/medium_portrait/1/2.jpg")
+        );
     }
 }

@@ -53,6 +53,17 @@ struct Episode {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Image {
+    #[serde(default, alias = "CoverType")]
+    cover_type: Option<String>,
+    #[serde(default, alias = "Url")]
+    url: Option<String>,
+    #[serde(default, alias = "RemoteUrl")]
+    remote_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Skyhook {
     #[serde(alias = "TvdbId")]
     tvdb_id: u64,
@@ -66,6 +77,12 @@ struct Skyhook {
     first_aired: Option<String>,
     #[serde(default, alias = "Network")]
     network: Option<String>,
+    #[serde(
+        default,
+        alias = "Images",
+        deserialize_with = "deserialize_null_default"
+    )]
+    images: Vec<Image>,
     #[serde(
         default,
         alias = "Genres",
@@ -168,6 +185,22 @@ impl ShowMetadataProvider for SkyhookShow {
                 })
             })
             .collect();
+        let poster_path = show
+            .images
+            .iter()
+            .find(|i| {
+                i.cover_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("poster"))
+            })
+            .and_then(|i| {
+                i.url
+                    .as_deref()
+                    .or(i.remote_url.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
         let genres = show
             .genres
             .into_iter()
@@ -180,6 +213,7 @@ impl ShowMetadataProvider for SkyhookShow {
             overview: show.overview,
             status: show.status,
             first_air_date: show.first_aired.and_then(date_prefix),
+            poster_path,
             network: show.network,
             genres,
             episodes,
@@ -213,6 +247,7 @@ mod tests {
             "status": "Ended",
             "firstAired": "2008-01-20T00:00:00Z",
             "network": "AMC",
+            "images": null,
             "genres": null,
             "episodes": null
         }"#;
@@ -221,6 +256,7 @@ mod tests {
         assert_eq!(details.tmdb_id, Some(1396));
         assert_eq!(details.first_air_date.as_deref(), Some("2008-01-20"));
         assert_eq!(details.network.as_deref(), Some("AMC"));
+        assert_eq!(details.poster_path, None);
         assert!(details.genres.is_empty());
         assert!(details.episodes.is_empty());
 
@@ -228,6 +264,10 @@ mod tests {
             "TvdbId": 81189,
             "Overview": "PascalCase payload",
             "FirstAired": "2008-01-20",
+            "Images": [
+                {"CoverType": "Banner", "Url": "https://artworks.thetvdb.com/banners/graphical/81189-g.jpg"},
+                {"CoverType": "Poster", "RemoteUrl": "https://artworks.thetvdb.com/banners/posters/81189-1.jpg"}
+            ],
             "Genres": ["Drama", "Crime", ""],
             "Episodes": [
                 {"SeasonNumber": null, "EpisodeNumber": 1, "Title": "Bad"},
@@ -235,6 +275,10 @@ mod tests {
             ]
         }"#;
         let details = provider.parse_details(details_missing_episodes).unwrap();
+        assert_eq!(
+            details.poster_path.as_deref(),
+            Some("https://artworks.thetvdb.com/banners/posters/81189-1.jpg")
+        );
         assert_eq!(details.genres, vec!["Drama", "Crime"]);
         assert_eq!(details.episodes.len(), 1);
         assert_eq!(details.episodes[0].season, 1);

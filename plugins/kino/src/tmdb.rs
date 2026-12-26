@@ -3,8 +3,8 @@ use serde::Deserialize;
 
 use crate::certifications::MovieCertification;
 use crate::metadata::{
-    CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit, SearchPage, YoutubeId,
-    url_encode_query,
+    CollectionDetails, CollectionPart, CreditEntry, MovieDetails, MovieMetadataProvider, SearchHit,
+    SearchPage, YoutubeId, url_encode_query,
 };
 use crate::movie_title;
 
@@ -74,6 +74,36 @@ struct TmdbVideo {
 }
 
 #[derive(Debug, Deserialize)]
+struct TmdbCollectionRef {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    poster_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbCollectionPart {
+    id: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbCollectionDetails {
+    #[serde(default)]
+    overview: Option<String>,
+    #[serde(default)]
+    poster_path: Option<String>,
+    #[serde(default)]
+    parts: Vec<TmdbCollectionPart>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TmdbDetailsResponse {
     id: u64,
     #[serde(default)]
@@ -100,6 +130,8 @@ struct TmdbDetailsResponse {
     overview: Option<String>,
     #[serde(default)]
     release_date: Option<String>,
+    #[serde(default)]
+    belongs_to_collection: Option<TmdbCollectionRef>,
 }
 
 pub struct TmdbMovie {
@@ -151,6 +183,38 @@ impl MovieMetadataProvider for TmdbMovie {
         self.url(format!(
             "movie/{id}?append_to_response=reviews,credits,release_dates,videos"
         ))
+    }
+
+    fn collection_url(&self, collection_id: u64) -> Option<String> {
+        Some(self.url(format!("collection/{collection_id}")))
+    }
+
+    fn parse_collection(&self, body: &[u8]) -> Result<CollectionDetails, String> {
+        let col: TmdbCollectionDetails = serde_json::from_slice(body)
+            .map_err(|err| format!("invalid TMDB collection JSON: {err}"))?;
+        let parts = col
+            .parts
+            .into_iter()
+            .filter(|p| p.id > 0 && !p.title.trim().is_empty())
+            .map(|p| {
+                let year = p
+                    .release_date
+                    .as_deref()
+                    .and_then(|d| d.get(..4))
+                    .and_then(|y| y.parse::<i64>().ok());
+                CollectionPart {
+                    id: p.id,
+                    title: p.title,
+                    year,
+                    poster_path: p.poster_path.filter(|s| !s.trim().is_empty()),
+                }
+            })
+            .collect();
+        Ok(CollectionDetails {
+            overview: col.overview.filter(|s| !s.trim().is_empty()),
+            poster_path: col.poster_path.filter(|s| !s.trim().is_empty()),
+            parts,
+        })
     }
 
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String> {
@@ -212,7 +276,7 @@ impl MovieMetadataProvider for TmdbMovie {
                     for row in rows.iter().take(30) {
                         if let Some(name) = row["name"].as_str() {
                             credits.push(CreditEntry {
-                                section,
+                                section: section.to_owned(),
                                 name: name.to_owned(),
                                 role: row[role_key].as_str().map(str::to_owned),
                                 profile_path: row["profile_path"].as_str().map(str::to_owned),
@@ -278,6 +342,21 @@ impl MovieMetadataProvider for TmdbMovie {
             fallback
         });
 
+        let collection_id = details
+            .belongs_to_collection
+            .as_ref()
+            .map(|c| c.id)
+            .filter(|&id| id > 0);
+        let collection_name = details
+            .belongs_to_collection
+            .as_ref()
+            .map(|c| c.name.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let collection_poster_path = details
+            .belongs_to_collection
+            .and_then(|c| c.poster_path)
+            .filter(|s| !s.trim().is_empty());
+
         Ok(MovieDetails {
             tmdb_id: details.id,
             imdb_id: details.imdb_id,
@@ -295,6 +374,9 @@ impl MovieMetadataProvider for TmdbMovie {
             runtime: details.runtime,
             overview: details.overview,
             release_date: details.release_date,
+            collection_id,
+            collection_name,
+            collection_poster_path,
             ..MovieDetails::default()
         })
     }
@@ -391,5 +473,116 @@ mod tests {
             details.youtube_trailer.as_deref(),
             Some("https://www.youtube.com/watch?v=abc123")
         );
+    }
+
+    #[test]
+    fn fetches_tmdb_collection_and_falls_back_on_error() {
+        use crate::MoviePlugin;
+        use annatarr_plugin_sdk::{
+            EnrichReplayHarness, HttpResponse, PropertyBuilder, configure, get_strings, get_text,
+        };
+
+        let item = MediaItem {
+            id: 1,
+            title: "The Matrix (1999)".into(),
+            monitored: true,
+            properties: PropertyBuilder::new()
+                .text("tmdb_id", "603")
+                .int("year", 1999)
+                .build(),
+        };
+        let details_body = br#"{
+            "id": 603,
+            "belongs_to_collection": {
+                "id": 2344,
+                "name": "The Matrix Collection",
+                "poster_path": "/ref-poster.jpg"
+            }
+        }"#;
+        let collection_body = br#"{
+            "id": 2344,
+            "name": "The Matrix Collection",
+            "overview": "Humans battle machines in a simulated reality.",
+            "poster_path": "/full-col.jpg",
+            "parts": [
+                {"id": 603, "title": "The Matrix", "release_date": "1999-03-31", "poster_path": "/m1.jpg"},
+                {"id": 604, "title": "The Matrix Reloaded", "release_date": "2003-05-15", "poster_path": null}
+            ]
+        }"#;
+
+        configure(vec![("metadata_provider".into(), "tmdb".into())]);
+        let (props, requests) = EnrichReplayHarness::run::<MoviePlugin, _>(&item, 4, |r| {
+            let body = if r.url.contains("/movie/603?") {
+                details_body.as_slice()
+            } else if r.url == "https://api.themoviedb.org/3/collection/2344" {
+                collection_body.as_slice()
+            } else {
+                panic!("unexpected request: {}", r.url);
+            };
+            HttpResponse {
+                id: r.id,
+                status: 200,
+                body: body.to_vec(),
+                error: None,
+            }
+        })
+        .unwrap();
+        configure(vec![]);
+
+        assert_eq!(requests.len(), 2);
+        assert_eq!(get_text(&props, "collection_id"), Some("2344"));
+        assert_eq!(
+            get_text(&props, "collection_name"),
+            Some("The Matrix Collection")
+        );
+        assert_eq!(
+            get_text(&props, "collection_overview"),
+            Some("Humans battle machines in a simulated reality.")
+        );
+        assert_eq!(
+            get_text(&props, "collection_poster_path"),
+            Some("/full-col.jpg")
+        );
+        let parts = get_strings(&props, "collection_parts").unwrap();
+        assert_eq!(parts.len(), 2);
+        let p0: serde_json::Value = serde_json::from_str(&parts[0]).unwrap();
+        assert_eq!(p0["id"], 603);
+        assert_eq!(p0["title"], "The Matrix");
+        assert_eq!(p0["year"], 1999);
+        assert_eq!(p0["poster_path"], "/m1.jpg");
+
+        // Graceful fallback when collection fetch returns 404
+        configure(vec![("metadata_provider".into(), "tmdb".into())]);
+        let (fallback_props, _) = EnrichReplayHarness::run::<MoviePlugin, _>(&item, 4, |r| {
+            if r.url.contains("/movie/603?") {
+                HttpResponse {
+                    id: r.id,
+                    status: 200,
+                    body: details_body.to_vec(),
+                    error: None,
+                }
+            } else {
+                HttpResponse {
+                    id: r.id,
+                    status: 404,
+                    body: Vec::new(),
+                    error: None,
+                }
+            }
+        })
+        .unwrap();
+        configure(vec![]);
+
+        assert_eq!(get_text(&fallback_props, "tmdb_id"), Some("603"));
+        assert_eq!(get_text(&fallback_props, "collection_id"), Some("2344"));
+        assert_eq!(
+            get_text(&fallback_props, "collection_name"),
+            Some("The Matrix Collection")
+        );
+        assert_eq!(
+            get_text(&fallback_props, "collection_poster_path"),
+            Some("/ref-poster.jpg")
+        );
+        assert!(get_strings(&fallback_props, "collection_parts").is_none());
     }
 }

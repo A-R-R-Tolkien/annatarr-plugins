@@ -5,7 +5,14 @@ use annatarr_plugin_sdk::{
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::movie_title;
-use crate::provider::{self, Stage};
+use crate::provider;
+
+#[derive(Serialize, Deserialize)]
+enum Stage {
+    Search,
+    Details(u64),
+    Collection(Box<MovieDetails>),
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(transparent)]
@@ -50,14 +57,30 @@ pub(crate) struct SearchPage {
     pub has_more_pages: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CreditEntry {
-    pub section: &'static str,
+    pub section: String,
     pub name: String,
     pub role: Option<String>,
     pub profile_path: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CollectionPart {
+    pub id: u64,
+    pub title: String,
+    pub year: Option<i64>,
+    pub poster_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CollectionDetails {
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub parts: Vec<CollectionPart>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct MovieDetails {
     pub tmdb_id: u64,
     pub imdb_id: Option<String>,
@@ -77,6 +100,11 @@ pub(crate) struct MovieDetails {
     pub runtime: Option<i64>,
     pub overview: Option<String>,
     pub release_date: Option<String>,
+    pub collection_id: Option<u64>,
+    pub collection_name: Option<String>,
+    pub collection_overview: Option<String>,
+    pub collection_poster_path: Option<String>,
+    pub collection_parts: Vec<CollectionPart>,
 }
 
 impl MovieDetails {
@@ -91,6 +119,13 @@ impl MovieDetails {
             ("homepage", self.homepage),
             ("overview", self.overview),
             ("release_date", self.release_date),
+            (
+                "collection_id",
+                self.collection_id.filter(|&id| id > 0).map(|id| id.to_string()),
+            ),
+            ("collection_name", self.collection_name),
+            ("collection_overview", self.collection_overview),
+            ("collection_poster_path", self.collection_poster_path),
         ] {
             if let Some(value) = value.filter(|s| !s.is_empty()) {
                 props = props.text(key, value);
@@ -127,6 +162,22 @@ impl MovieDetails {
                 .map(|c| serde_json::json!([c.section, c.name, c.role, c.profile_path]).to_string())
                 .collect();
             props = props.strings("tmdb_credits", people);
+        }
+        if !self.collection_parts.is_empty() {
+            let parts = self
+                .collection_parts
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "title": p.title,
+                        "year": p.year,
+                        "poster_path": p.poster_path,
+                    })
+                    .to_string()
+                })
+                .collect();
+            props = props.strings("collection_parts", parts);
         }
         props.build()
     }
@@ -196,6 +247,14 @@ pub(crate) trait MovieMetadataProvider {
     fn parse_search(&self, body: &[u8]) -> Result<SearchPage, String>;
     fn parse_details(&self, body: &[u8]) -> Result<MovieDetails, String>;
 
+    fn collection_url(&self, _collection_id: u64) -> Option<String> {
+        None
+    }
+
+    fn parse_collection(&self, _body: &[u8]) -> Result<CollectionDetails, String> {
+        Err(format!("{} does not support collection fetches", self.name()))
+    }
+
     fn ambiguous_match_error(&self) -> String {
         "No unique match. Set the TMDB ID in Edit and retry.".into()
     }
@@ -243,6 +302,32 @@ pub(crate) trait MovieMetadataProvider {
                         let details = self.parse_details(body)?;
                         if details.tmdb_id != id {
                             return Err(format!("Unexpected {} movie ID", self.name()));
+                        }
+                        if let Some(collection_id) = details.collection_id.filter(|&cid| cid > 0)
+                            && let Some(url) = self.collection_url(collection_id)
+                        {
+                            return Ok(EnrichStageOutcome::Need {
+                                requests: vec![self.build_request(url)],
+                                next_state: Stage::Collection(Box::new(details)),
+                            });
+                        }
+                        return Ok(EnrichStageOutcome::Done(details.into_properties()));
+                    }
+                    Some(Stage::Collection(mut details)) => {
+                        if let Ok(body) = find_ok_body(resps, self.name())
+                            && let Ok(col) = self.parse_collection(body)
+                        {
+                            if let Some(overview) = col.overview.filter(|s| !s.trim().is_empty()) {
+                                details.collection_overview = Some(overview);
+                            }
+                            if let Some(poster_path) =
+                                col.poster_path.filter(|s| !s.trim().is_empty())
+                            {
+                                details.collection_poster_path = Some(poster_path);
+                            }
+                            if !col.parts.is_empty() {
+                                details.collection_parts = col.parts;
+                            }
                         }
                         return Ok(EnrichStageOutcome::Done(details.into_properties()));
                     }

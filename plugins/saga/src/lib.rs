@@ -67,13 +67,56 @@ fn detect_quality(title: &str, res: &str) -> Option<String> {
     Some(label.to_owned())
 }
 
+fn is_junk_title(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('.') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "ds store" | "ds_store" | "thumbs" | "thumbs.db" | "desktop" | "desktop.ini"
+    )
+}
+
+fn leading_episode_only(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    let digit_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .filter(|&i| (1..=3).contains(&i))?;
+    let num: i64 = trimmed[..digit_end].parse().ok()?;
+    let rest = trimmed[digit_end..].trim_start();
+    let after_dash = rest.strip_prefix('-')?.trim_start();
+    (!after_dash.is_empty()).then_some(num)
+}
+
+fn is_year_token(token: &str) -> bool {
+    let inner = token
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| token.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .unwrap_or(token);
+    inner.len() == 4
+        && inner.bytes().all(|b| b.is_ascii_digit())
+        && (inner.starts_with("19") || inner.starts_with("20"))
+}
+
 fn clean_extracted_title(prefix: &str) -> String {
-    prefix
-        .replace(['.', '_'], " ")
+    let normalized = prefix.replace(['.', '_'], " ");
+    let mut tokens: Vec<&str> = normalized
         .trim_matches(|c: char| c.is_whitespace() || c == '-')
         .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    // Strip a trailing disambiguation year (e.g. "(2001)", "[2019]", or "2019")
+    // only when a non-empty show title precedes it, so numeric titles like
+    // "1883", "1923", or "24" remain intact.
+    if tokens.len() > 1 && tokens.last().is_some_and(|t| is_year_token(t)) {
+        tokens.pop();
+        while tokens.last().is_some_and(|t| *t == "-") {
+            tokens.pop();
+        }
+    }
+    tokens.join(" ")
 }
 
 mod schema;
@@ -107,27 +150,47 @@ impl MediaPlugin for ShowPlugin {
     }
 
     fn parse_release(title: &str) -> ParsedRelease {
+        if is_junk_title(title) {
+            return ParsedRelease {
+                media_title: String::new(),
+                quality: None,
+                release_group: None,
+                properties: Vec::new(),
+                raw: title.to_owned(),
+            };
+        }
+
         let mut props = PropertyBuilder::new();
         let resolution = resolution(title);
-        let cut_idx = if let Some((i, (season, episode))) = release::find(title, release::episodes)
-            .or_else(|| release::find(title, release::cross_episode))
-        {
-            if let (Ok(season), Ok(episode)) = (season.parse(), episode.parse()) {
-                props = props.int("season", season).int("episode", episode);
+        let episode_or_date =
+            if let Some((i, (season, episode))) = release::find(title, release::episodes)
+                .or_else(|| release::find(title, release::cross_episode))
+            {
+                if let (Ok(season), Ok(episode)) = (season.parse(), episode.parse()) {
+                    props = props.int("season", season).int("episode", episode);
+                    Some(i)
+                } else {
+                    None
+                }
+            } else if let Some((i, (y, m, d))) = release::find(title, release::date) {
+                props = props.text("air_date", format!("{y}-{m}-{d}"));
                 Some(i)
             } else {
                 None
-            }
-        } else if let Some((i, (y, m, d))) = release::find(title, release::date) {
-            props = props.text("air_date", format!("{y}-{m}-{d}"));
-            Some(i)
+            };
+
+        let cut_idx = episode_or_date.or_else(|| resolution.map(|(offset, _)| offset));
+        let media_title = if episode_or_date.is_none()
+            && let Some(ep_num) = leading_episode_only(title)
+        {
+            props = props.int("episode", ep_num);
+            String::new()
         } else {
-            None
-        }
-        .or_else(|| resolution.map(|(offset, _)| offset));
-        let media_title = match cut_idx {
-            Some(idx) if idx > 0 => clean_extracted_title(&title[..idx]),
-            _ => clean_extracted_title(title),
+            match cut_idx {
+                Some(idx) if idx > 0 => clean_extracted_title(&title[..idx]),
+                Some(0) => String::new(),
+                _ => clean_extracted_title(title),
+            }
         };
 
         let quality = resolution.and_then(|(_, res)| detect_quality(title, res));
@@ -553,5 +616,67 @@ mod tests {
             panic!()
         };
         assert_eq!(data[0], r#"[[[1,1],"Good News About Hell","2022-02-18"]]"#);
+    }
+
+    #[test]
+    fn strips_trailing_year_preserves_numeric_titles_and_rejects_junk_or_episode_only() {
+        // Trailing year stripped when preceded by a show title
+        let p = ShowPlugin::parse_release("24 (2001) S01E01 1080p WEB-DL");
+        assert_eq!(p.media_title, "24");
+        assert_eq!(get_int(&p.properties, "season"), Some(1));
+        assert_eq!(get_int(&p.properties, "episode"), Some(1));
+
+        let p = ShowPlugin::parse_release("A Confession (2019) S01E01");
+        assert_eq!(p.media_title, "A Confession");
+        assert_eq!(get_int(&p.properties, "season"), Some(1));
+        assert_eq!(get_int(&p.properties, "episode"), Some(1));
+
+        assert_eq!(ShowPlugin::parse_release("24 2001").media_title, "24");
+        assert_eq!(
+            ShowPlugin::parse_release("A Confession 2019").media_title,
+            "A Confession"
+        );
+        assert_eq!(
+            ShowPlugin::parse_release("1923 (2022) S01E01").media_title,
+            "1923"
+        );
+
+        // Numeric show titles must not be stripped when the number IS the title
+        assert_eq!(ShowPlugin::parse_release("1883").media_title, "1883");
+        assert_eq!(ShowPlugin::parse_release("1883.S01E01.1080p").media_title, "1883");
+        assert_eq!(ShowPlugin::parse_release("1923").media_title, "1923");
+        assert_eq!(ShowPlugin::parse_release("24").media_title, "24");
+        assert_eq!(ShowPlugin::parse_release("11.22.63").media_title, "11 22 63");
+
+        // Junk / OS metadata files return an empty media_title
+        for junk in [".DS_Store", "DS Store", "._episode.mkv", "Thumbs.db", "desktop.ini"] {
+            let p = ShowPlugin::parse_release(junk);
+            assert!(
+                p.media_title.is_empty(),
+                "expected empty media_title for junk {junk:?}, got {:?}",
+                p.media_title
+            );
+        }
+
+        // Episode-only numbered filenames do not invent fake show titles
+        for (raw, expected_ep) in [
+            ("1 - The Rabbit Hole", 1),
+            ("2 - The Kill Floor", 2),
+            ("08 - The Day in Question", 8),
+        ] {
+            let p = ShowPlugin::parse_release(raw);
+            assert!(
+                p.media_title.is_empty(),
+                "expected empty media_title for episode-only {raw:?}, got {:?}",
+                p.media_title
+            );
+            assert_eq!(get_int(&p.properties, "episode"), Some(expected_ep));
+        }
+
+        // Bare S01E01 without show name produces empty media_title (lets scanner use parent dir)
+        let bare = ShowPlugin::parse_release("S01E01.1080p.WEB-DL");
+        assert!(bare.media_title.is_empty());
+        assert_eq!(get_int(&bare.properties, "season"), Some(1));
+        assert_eq!(get_int(&bare.properties, "episode"), Some(1));
     }
 }
